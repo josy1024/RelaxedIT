@@ -1,9 +1,11 @@
+#Requires -Version 7.0
 <#
 .SYNOPSIS
     One build for local and GitHub: copies all RelaxedIT modules to ./out, sets the version, regenerates
     FunctionsToExport and optionally publishes to the PowerShell Gallery. The repo files are never changed.
 
 .DESCRIPTION
+    Needs pwsh 7 (RelaxedIT.AzLog is a PowerShell 7 module, Update-ModuleManifest validates that).
     Used by .github/workflows/release.yml (tag vX.Y.Z) and by publish.ps1 (local fallback).
       * version: from the parameter (= git tag), written into every manifest + Test-RelaxedIT
       * FunctionsToExport: all top level functions of the psm1 (nested helper functions are ignored)

@@ -16,7 +16,10 @@ Describe "build.ps1" {
 
     It "builds all modules into an out folder with the given version, repo stays unchanged" {
         $before = (Import-PowerShellDataFile -Path (Join-Path $script:repo "RelaxedIT/RelaxedIT.psd1")).ModuleVersion
-        & (Join-Path $script:repo "build.ps1") -Version 9.8.7 -OutDir $script:out | Out-Null
+        # always in pwsh 7 (build.ps1 #Requires 7: AzLog is a pwsh-only module), also when Pester runs in Windows PowerShell 5.1
+        $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+        & $pwsh -NoProfile -NonInteractive -File (Join-Path $script:repo "build.ps1") -Version 9.8.7 -OutDir $script:out | Out-Null
+        $LASTEXITCODE | Should -Be 0
 
         foreach ($name in @("RelaxedIT", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Update"))
         {
