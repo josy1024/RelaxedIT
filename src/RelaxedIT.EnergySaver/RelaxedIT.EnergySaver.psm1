@@ -9,9 +9,19 @@
     if (!(test-path -path $config ))
     {
         $base = (Get-Module RelaxedIT.EnergySaver).ModuleBase
-        Test-AndCreatePath -Path (Get-BasePath -Path $config)
-        copy-item -Path (join-path $base "EnergySaver.json") -Destination $config
-        Write-RelaxedIT "[Initial]: copy default config: ""$config"""
+        $defaultConfig = join-path $base "EnergySaver.json"
+        try
+        {
+            Test-AndCreatePath -Path (Get-BasePath -Path $config)
+            copy-item -Path $defaultConfig -Destination $config -ErrorAction Stop
+            Write-RelaxedIT "[Initial]: copy default config: ""$config"""
+        }
+        catch
+        {
+            # C:\ProgramData\RelaxedIT is read only for normal users (it holds scripts SYSTEM executes)
+            Write-RelaxedIT "[WRN] cannot create ""$config"" as this user, using module default ""$defaultConfig"""
+            $config = $defaultConfig
+        }
     }
 
     $configOBJ = (Get-RelaxedITConfig -config $config)

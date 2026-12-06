@@ -1,0 +1,154 @@
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+# Pure logic tests: run on any OS (pwsh 7) and in CI. Windows only parts (task, ACL, choco) are covered by the
+# Windows Sandbox end to end test.
+#   Invoke-Pester -Path ./tests
+
+BeforeAll {
+    $repo = Split-Path -Parent $PSScriptRoot
+    Import-Module (Join-Path $repo "RelaxedIT/RelaxedIT.psd1") -Force
+    Import-Module (Join-Path $repo "src/RelaxedIT.Update/RelaxedIT.Update.psd1") -Force
+    $script:tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("relaxedit-tests-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $script:tmp -Force | Out-Null
+    $env:relaxedlog = Join-Path $script:tmp "test.log"
+}
+
+AfterAll {
+    Remove-Item -Path $script:tmp -Recurse -Force -ErrorAction SilentlyContinue
+    $env:relaxedlog = $null
+}
+
+Describe "Select-RelaxedITModuleVersion (ring delay)" {
+    BeforeAll {
+        $now = [datetime]"2026-12-06 12:00"
+        $candidates = @(
+            [pscustomobject]@{ Version = "0.0.99"; PublishedDate = $now.AddDays(-10) }
+            [pscustomobject]@{ Version = "0.0.100"; PublishedDate = $now.AddHours(-50) }
+            [pscustomobject]@{ Version = "0.0.101"; PublishedDate = $now.AddHours(-2) }
+            [pscustomobject]@{ Version = "0.0.102-beta"; PublishedDate = $now.AddHours(-100) }
+        )
+    }
+
+    It "ring 0 takes the newest release immediately" {
+        (Select-RelaxedITModuleVersion -Candidates $candidates -Ring 0 -DelayHours 48 -Now $now).Version | Should -Be ([version]"0.0.101")
+    }
+
+    It "ring 1 skips releases younger than the delay" {
+        (Select-RelaxedITModuleVersion -Candidates $candidates -Ring 1 -DelayHours 48 -Now $now).Version | Should -Be ([version]"0.0.100")
+    }
+
+    It "compares versions numerically, not as text (0.0.100 > 0.0.99)" {
+        (Select-RelaxedITModuleVersion -Candidates $candidates[0..1] -Ring 0 -Now $now).Version | Should -Be ([version]"0.0.100")
+    }
+
+    It "ignores prerelease versions" {
+        (Select-RelaxedITModuleVersion -Candidates $candidates[3] -Ring 0 -Now $now) | Should -BeNullOrEmpty
+    }
+
+    It "returns nothing when no release is old enough" {
+        (Select-RelaxedITModuleVersion -Candidates $candidates[2] -Ring 1 -DelayHours 48 -Now $now) | Should -BeNullOrEmpty
+    }
+}
+
+Describe "Client config" {
+    It "defaults to ring 1 / 48 h / 72 h / 8 h without a file" {
+        $cfg = Get-RelaxedITClientConfig -Path (Join-Path $script:tmp "missing.json")
+        $cfg.ring | Should -Be 1
+        $cfg.ringDelayHours | Should -Be 48
+        $cfg.moduleUpdateHours | Should -Be 72
+        $cfg.patchIntervalHours | Should -Be 8
+    }
+
+    It "Set-RelaxedITClientConfig -Ring 0 is read back and keeps the other defaults" {
+        $p = Join-Path $script:tmp "relaxedit.json"
+        Set-RelaxedITClientConfig -Ring 0 -Path $p
+        $cfg = Get-RelaxedITClientConfig -Path $p
+        $cfg.ring | Should -Be 0
+        $cfg.ringDelayHours | Should -Be 48
+    }
+
+    It "falls back to defaults on a broken file" {
+        $p = Join-Path $script:tmp "broken.json"
+        "{ not json" | Set-Content -Path $p
+        (Get-RelaxedITClientConfig -Path $p).ring | Should -Be 1
+    }
+}
+
+Describe "Compare-LastRun" {
+    It "runs when the timestamp file is missing" {
+        Compare-LastRun -LastrunTime (Join-Path $script:tmp "none.json") -maxHours 8 | Should -BeTrue
+    }
+
+    It "skips when the last run is younger than maxHours" {
+        $p = Join-Path $script:tmp "recent.json"
+        @{ LastRun = (Get-Date).AddHours(-1).ToString("o") } | ConvertTo-Json | Set-Content -Path $p
+        Compare-LastRun -LastrunTime $p -maxHours 8 | Should -BeFalse
+    }
+
+    It "runs when the last run is older than maxHours" {
+        $p = Join-Path $script:tmp "old.json"
+        @{ LastRun = (Get-Date).AddHours(-9).ToString("o") } | ConvertTo-Json | Set-Content -Path $p
+        Compare-LastRun -LastrunTime $p -maxHours 8 | Should -BeTrue
+    }
+
+    It "runs on a broken timestamp file" {
+        $p = Join-Path $script:tmp "malformed.json"
+        "{ nope" | Set-Content -Path $p
+        Compare-LastRun -LastrunTime $p -maxHours 8 | Should -BeTrue
+    }
+
+    It "Update-LastRunTime creates the folder and returns nothing to the pipeline" {
+        $p = Join-Path $script:tmp "sub/dir/stamp.json"
+        $out = Update-LastRunTime -LastrunTime $p
+        $out | Should -BeNullOrEmpty
+        Test-Path $p | Should -BeTrue
+    }
+}
+
+Describe "bootstrap.ps1" {
+    BeforeAll {
+        $bootstrap = Join-Path (Split-Path -Parent $PSScriptRoot) "src/RelaxedIT.Update/bootstrap.ps1"
+    }
+
+    It "parses without errors" {
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($bootstrap, [ref]$null, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+    }
+
+    It "is pure ASCII (Windows PowerShell 5.1 reads files without BOM as ANSI)" {
+        $bytes = [System.IO.File]::ReadAllBytes($bootstrap)
+        @($bytes | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+    }
+
+    It "declares a BootstrapVersion" {
+        Get-RelaxedITBootstrapVersion -Path $bootstrap | Should -BeGreaterThan 0
+    }
+
+    It "Install-RelaxedITBootstrap installs and does not downgrade a newer local copy" {
+        $dst = Join-Path $script:tmp "boot/bootstrap.ps1"
+        Install-RelaxedITBootstrap -Destination $dst | Should -BeTrue
+        Test-Path $dst | Should -BeTrue
+
+        "# BootstrapVersion: 999`n# local newer copy" | Set-Content -Path $dst
+        Install-RelaxedITBootstrap -Destination $dst | Should -BeTrue
+        Get-RelaxedITBootstrapVersion -Path $dst | Should -Be 999
+
+        Install-RelaxedITBootstrap -Destination $dst -Force | Should -BeTrue
+        Get-RelaxedITBootstrapVersion -Path $dst | Should -Be (Get-RelaxedITBootstrapVersion -Path $bootstrap)
+    }
+}
+
+Describe "install.ps1" {
+    It "parses without errors and is pure ASCII" {
+        $installer = Join-Path (Split-Path -Parent $PSScriptRoot) "install.ps1"
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+        @([System.IO.File]::ReadAllBytes($installer) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+    }
+
+    It "never calls exit when started via iex (would close the user's console)" {
+        $installer = Get-Content -Raw -Path (Join-Path (Split-Path -Parent $PSScriptRoot) "install.ps1")
+        $installer | Should -Match 'if \(\$PSCommandPath\)\s*\{\s*exit \$exitCode'
+    }
+}
