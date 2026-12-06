@@ -37,6 +37,12 @@ missing version numbers are for refactoring, tests and code optimisations.
 * module default 3rdParty.json is always the base, local C:\ProgramData\RelaxedIT\3rdParty.json only overrides (old "programs" format still read)
 * FIX empty uninstall list skipped the whole update; desktop cleanup only removes shortcuts created during the run
 
+### CI, release, sandbox
+
+* GitHub Actions CI: PSScriptAnalyzer (errors fail) + Pester in pwsh 7 AND Windows PowerShell 5.1
+* release only via tag `vX.Y.Z`: tests, version into all manifests, publish core first / RelaxedIT.Update last, key from secret PSGALLERY_API_KEY
+* Windows Sandbox end to end test: tests/sandbox/Start-RelaxedITSandbox.ps1 (-Source Local|Gallery): fresh Windows, install twice, smoke test, first task run, self heal check
+
 ## [0.0.94] - 2026-09-24
 
 * 0.0.98 envvar handling

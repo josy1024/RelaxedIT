@@ -216,6 +216,6 @@ Describe "Module source" {
         $tokens = $null; $errors = $null
         $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
         $errors | Should -BeNullOrEmpty
-        @($tokens | Where-Object { $_.Kind -in @("QuestionQuestion", "QuestionMark", "QuestionDot", "QuestionLBracket", "QuestionQuestionEquals") }).Count | Should -Be 0
+        @($tokens | Where-Object { "$($_.Kind)" -in @("QuestionQuestion", "QuestionMark", "QuestionDot", "QuestionLBracket", "QuestionQuestionEquals") }).Count | Should -Be 0
     }
 }
