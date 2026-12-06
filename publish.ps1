@@ -1,5 +1,5 @@
-#Requires -Version 7.0
-﻿<#
+﻿#Requires -Version 7.0
+<#
 .SYNOPSIS
     LOCAL FALLBACK for publishing. The normal way is a git tag (see README "Release"):
         git tag v0.1.0; git push origin v0.1.0
