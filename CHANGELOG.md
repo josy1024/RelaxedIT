@@ -39,6 +39,8 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ### CI, release, sandbox
 
+* build.ps1: one build for pipeline and local publish.ps1 (./out copy, version from tag, FunctionsToExport regenerated, publish order, skip existing); publish.ps1 is now the local fallback (-Version, runs tests); Pester checks manifest exports
+
 * GitHub Actions CI: PSScriptAnalyzer (errors fail) + Pester in pwsh 7 AND Windows PowerShell 5.1
 * release only via tag `vX.Y.Z`: tests, version into all manifests, publish core first / RelaxedIT.Update last, key from secret PSGALLERY_API_KEY
 * Windows Sandbox end to end test: tests/sandbox/Start-RelaxedITSandbox.ps1 (-Source Local|Gallery): fresh Windows, install twice, smoke test, first task run, self heal check

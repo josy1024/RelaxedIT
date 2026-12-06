@@ -47,7 +47,15 @@ git tag v0.1.0; git push origin v0.1.0
 ```
 
 Needs the repository secret `PSGALLERY_API_KEY` (key scoped to `RelaxedIT*`, short lifetime) in the environment `psgallery`.
-Run the sandbox test before tagging. `publish.ps1` stays as manual fallback.
+Run the sandbox test before tagging. Version = tag, the repo manifests are not bumped.
+
+Build and publish go through one script, `build.ps1` (copies to `./out`, sets the version, regenerates `FunctionsToExport`, publishes core first). The pipeline and the local fallback both use it:
+
+```powershell
+./build.ps1 -Version 0.1.0            # build only, look at ./out
+./build.ps1 -CheckExports             # manifests in sync with the psm1? (also a Pester test)
+.\publish.ps1 -Version 0.1.0          # LOCAL FALLBACK: tests + build + publish with $key from vars.ps1, then tag the same version
+```
 
 Published to PowershellGallery: https://www.powershellgallery.com/packages?q=relaxedIT
 
