@@ -33,8 +33,21 @@ How it works: [docs/spec-3rdparty-patching.md](docs/spec-3rdparty-patching.md)
 ## Tests
 
 ```powershell
-Invoke-Pester -Path ./tests
+Invoke-Pester -Path ./tests                      # unit tests (also run by GitHub Actions in pwsh 7 and Windows PowerShell 5.1)
+.\tests\sandbox\Start-RelaxedITSandbox.ps1        # end to end on a fresh Windows (Windows Sandbox), repo code
+.\tests\sandbox\Start-RelaxedITSandbox.ps1 -Source Gallery   # same with what is published right now
 ```
+
+## Release
+
+Only via tag, GitHub Actions publishes all modules (`.github/workflows/release.yml`):
+
+```powershell
+git tag v0.1.0; git push origin v0.1.0
+```
+
+Needs the repository secret `PSGALLERY_API_KEY` (key scoped to `RelaxedIT*`, short lifetime) in the environment `psgallery`.
+Run the sandbox test before tagging. `publish.ps1` stays as manual fallback.
 
 Published to PowershellGallery: https://www.powershellgallery.com/packages?q=relaxedIT
 

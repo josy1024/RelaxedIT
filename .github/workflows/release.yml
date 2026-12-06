@@ -1,0 +1,80 @@
+name: Release to PowerShell Gallery
+
+# Publish ONLY from here: push a tag like v0.1.0. The gallery API key lives in the repository secret
+# PSGALLERY_API_KEY (scoped to RelaxedIT*, short lifetime) and never on a PC.
+#   git tag v0.1.0 && git push origin v0.1.0
+# Ring 1 clients pick the release up after 48 h, ring 0 clients immediately.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    environment: psgallery
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version from tag
+        id: version
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          if (-not ($v -match '^\d+\.\d+\.\d+$')) { throw "tag must look like v1.2.3, got ${{ github.ref_name }}" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "Releasing $v"
+
+      - name: Tests must pass
+        run: |
+          Install-Module Pester -MinimumVersion 5.5.0 -Force -Scope CurrentUser -SkipPublisherCheck -AllowClobber
+          $cfg = New-PesterConfiguration
+          $cfg.Run.Path = './tests'
+          $cfg.Run.Exit = $true
+          Invoke-Pester -Configuration $cfg
+
+      - name: Set version in manifests
+        run: |
+          $v = '${{ steps.version.outputs.version }}'
+          # EnergySaver requires RelaxedIT: make the repo modules discoverable for Test-ModuleManifest / Publish-Module
+          $sep = [IO.Path]::PathSeparator
+          "PSModulePath=$PWD$sep$PWD/src$sep$env:PSModulePath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $env:PSModulePath = "$PWD$sep$PWD/src$sep$env:PSModulePath"
+          $manifests = @('./RelaxedIT/RelaxedIT.psd1') + @(Get-ChildItem ./src -Recurse -Filter *.psd1 | ForEach-Object FullName)
+          foreach ($m in $manifests) {
+            Update-ModuleManifest -Path $m -ModuleVersion $v
+            Test-ModuleManifest -Path $m | Out-Null
+          }
+          # version string reported by Test-RelaxedIT (used in the Azure ping)
+          $core = './RelaxedIT/RelaxedIT.psm1'
+          $text = Get-Content -Raw -Path $core
+          $text = $text -replace '\$ver = "[\d\.]+"', ('$ver = "' + $v + '"')
+          Set-Content -Path $core -Value $text -Encoding utf8BOM -NoNewline
+
+      - name: Publish (core first, RelaxedIT.Update last)
+        env:
+          PSGALLERY_API_KEY: ${{ secrets.PSGALLERY_API_KEY }}
+        run: |
+          if (-not $env:PSGALLERY_API_KEY) { throw "secret PSGALLERY_API_KEY missing" }
+          $v = '${{ steps.version.outputs.version }}'
+          $order = @(
+            @{ Name = 'RelaxedIT';             Path = './RelaxedIT' },
+            @{ Name = 'RelaxedIT.Tools';       Path = './src/RelaxedIT.Tools' },
+            @{ Name = 'RelaxedIT.AzLog';       Path = './src/RelaxedIT.AzLog' },
+            @{ Name = 'RelaxedIT.3rdParty';    Path = './src/RelaxedIT.3rdParty' },
+            @{ Name = 'RelaxedIT.EnergySaver'; Path = './src/RelaxedIT.EnergySaver' },
+            @{ Name = 'RelaxedIT.Update';      Path = './src/RelaxedIT.Update' }
+          )
+          foreach ($m in $order) {
+            if (Find-Module -Name $m.Name -RequiredVersion $v -Repository PSGallery -ErrorAction SilentlyContinue) {
+              Write-Output "$($m.Name) $v already published - skip"
+              continue
+            }
+            Write-Output "publishing $($m.Name) $v"
+            Publish-Module -Path $m.Path -Repository PSGallery -NuGetApiKey $env:PSGALLERY_API_KEY -ErrorAction Stop
+          }
