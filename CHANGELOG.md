@@ -13,6 +13,20 @@ missing version numbers are for refactoring, tests and code optimisations.
 * get-help for all modules
 * RelaxedIT.GetConfigfromAz ? (Company/Unit/Team)
 
+### Robust update + install (spec: [docs/spec-3rdparty-patching.md](docs/spec-3rdparty-patching.md))
+
+* NEW bootstrap.ps1 (Windows PowerShell 5.1): the task runs it instead of the module; falls back to N-1, reinstalls from the gallery, repairs a missing pwsh
+* NEW ring delay: ring 1 (default) installs gallery releases only after 48 h, ring 0 immediately (`Set-RelaxedITClientConfig -Ring 0`, `install.ps1 -Ring 0`)
+* self update only when newer, import verified in a separate process, rollback on failure, keeps current + N-1, runs every 72 h
+* task: hourly + startup + logon triggers, real intervals via timestamps (patching every 8 h); registered with -Force (no more unregister-then-register); self heal on every run
+* task run: lock against parallel runs, every step in its own try, 3rd party patching is waited for, timestamp only on success (retry at next trigger), ping "Error", drivers with 20 min timeout
+* C:\ProgramData\RelaxedIT ACL: Users read only (SYSTEM executes scripts/DLLs from there)
+* install.ps1: self elevation (UAC), NuGet provider + PowerShellGet up front, AllUsers only, retries, smoke test (`Test-RelaxedITInstallation`), exit code; never `exit` when started via iex
+* FIX Write-RelaxedIT: every line after the first one went to c:\temp\ps\default.log
+* logs: C:\ProgramData\RelaxedIT\logs when elevated (else %TEMP%\RelaxedIT), 90 day rotation
+* FIX console colors in Windows PowerShell 5.1 (`e escape is pwsh 7 only)
+* Pester tests in ./tests
+
 ## [0.0.94] - 2026-09-24
 
 * 0.0.98 envvar handling

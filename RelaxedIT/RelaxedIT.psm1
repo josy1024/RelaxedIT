@@ -49,18 +49,18 @@ function Get-ColorText
     # Replace patterns with colored text
     try
     {
-        $text = [regex]::Replace($text, $darkGrayPattern, { param($match) "`e[90m$($match.Value)`e[0m" })  # DarkGray
-        $text = [regex]::Replace($text, $BracketPattern, { param($match) "`e[90m$($match.Value)`e[0m" })  # DarkGray
-        $text = [regex]::Replace($text, $datePatternYYYYMMDD, { param($match) "`e[32m$($match.Value)`e[0m" })   # Green for YYYY-MM-DD
-        $text = [regex]::Replace($text, $datePatternDDMMYYYY_slash, { param($match) "`e[32m$($match.Value)`e[0m" })   # Green for DD/MM/YYYY
-        $text = [regex]::Replace($text, $datePatternDDMMYYYY, { param($match) "`e[32m$($match.Value)`e[0m" })   # Green for DD.MM.YYYY
-        $text = [regex]::Replace($text, $hourPattern, { param($match) "`e[32m$($match.Value)`e[0m" })   # Green for HH:MM:SS
-        $text = [regex]::Replace($text, $digitPattern, { param($match) "`e[35m$($match.Value)`e[0m" })  # DarkMagenta
-        $text = [regex]::Replace($text, $varPattern, { param($match) "`e[93m$($match.Value)`e[0m" }) # @variablename
-        $text = [regex]::Replace($text, $quotePattern, { param($match) "`e[96m$($match.Value)`e[0m" })  # Cyan
-        $text = [regex]::Replace($text, $bluePattern, { param($match) "`e[34m$($match.Value)`e[0m" })  # blue
-        $text = [regex]::Replace($text, $redPattern, { param($match) "`e[31m$($match.Value)`e[0m" })  # red
-        $text = [regex]::Replace($text, $keywordPattern, { param($match) "`e[31m$($match.Value)`e[0m" })  # red
+        $text = [regex]::Replace($text, $darkGrayPattern, { param($match) "$([char]27)[90m$($match.Value)$([char]27)[0m" })  # DarkGray
+        $text = [regex]::Replace($text, $BracketPattern, { param($match) "$([char]27)[90m$($match.Value)$([char]27)[0m" })  # DarkGray
+        $text = [regex]::Replace($text, $datePatternYYYYMMDD, { param($match) "$([char]27)[32m$($match.Value)$([char]27)[0m" })   # Green for YYYY-MM-DD
+        $text = [regex]::Replace($text, $datePatternDDMMYYYY_slash, { param($match) "$([char]27)[32m$($match.Value)$([char]27)[0m" })   # Green for DD/MM/YYYY
+        $text = [regex]::Replace($text, $datePatternDDMMYYYY, { param($match) "$([char]27)[32m$($match.Value)$([char]27)[0m" })   # Green for DD.MM.YYYY
+        $text = [regex]::Replace($text, $hourPattern, { param($match) "$([char]27)[32m$($match.Value)$([char]27)[0m" })   # Green for HH:MM:SS
+        $text = [regex]::Replace($text, $digitPattern, { param($match) "$([char]27)[35m$($match.Value)$([char]27)[0m" })  # DarkMagenta
+        $text = [regex]::Replace($text, $varPattern, { param($match) "$([char]27)[93m$($match.Value)$([char]27)[0m" }) # @variablename
+        $text = [regex]::Replace($text, $quotePattern, { param($match) "$([char]27)[96m$($match.Value)$([char]27)[0m" })  # Cyan
+        $text = [regex]::Replace($text, $bluePattern, { param($match) "$([char]27)[34m$($match.Value)$([char]27)[0m" })  # blue
+        $text = [regex]::Replace($text, $redPattern, { param($match) "$([char]27)[31m$($match.Value)$([char]27)[0m" })  # red
+        $text = [regex]::Replace($text, $keywordPattern, { param($match) "$([char]27)[31m$($match.Value)$([char]27)[0m" })  # red
 
     }
     catch
@@ -122,12 +122,83 @@ function Start-RelaxedLog
     param (
         [Parameter()]
         [string]$action = "action",
-        [string]$logfilepath = "c:\temp\ps\default.log"
+        [string]$logfilepath = ""
     )
-    $logname = "$action" + ($MyInvocation.ScriptName.Split("\")[-1]).trimend(".ps1") + (Get-LogDateFileString) + ".log"
+    if (-not $logfilepath)
+    {
+        $logfilepath = Join-Path (Get-RelaxedITLogDir) "default.log"
+    }
+    $scriptName = ""
+    if ($MyInvocation.ScriptName)
+    {
+        $scriptName = [System.IO.Path]::GetFileNameWithoutExtension($MyInvocation.ScriptName)
+    }
+    $logname = "$action" + $scriptName + (Get-LogDateFileString) + ".log"
 
-    $logfilepath = $logfilepath -replace "default.log", $logname
+    $logfilepath = $logfilepath -replace "default\.log", $logname
     Set-EnvVar -name "relaxedlog" -value $logfilepath
+}
+
+function Test-RelaxedITAdmin
+{
+    <#
+    .SYNOPSIS
+        Returns $true when the current process runs elevated (Administrator or SYSTEM) on Windows.
+    #>
+    if (-not ($PSVersionTable.PSVersion.Major -le 5 -or $IsWindows))
+    {
+        return $false
+    }
+    try
+    {
+        $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch
+    {
+        return $false
+    }
+}
+
+function Get-RelaxedITLogDir
+{
+    <#
+    .SYNOPSIS
+        Log folder: C:\ProgramData\RelaxedIT\logs when elevated (SYSTEM task, installer), otherwise the user's TEMP\RelaxedIT.
+    #>
+    if ($env:ProgramData -and (Test-RelaxedITAdmin))
+    {
+        return (Join-Path $env:ProgramData "RelaxedIT\logs")
+    }
+    return (Join-Path ([System.IO.Path]::GetTempPath()) "RelaxedIT")
+}
+
+function Remove-RelaxedITOldLogs
+{
+    <#
+    .SYNOPSIS
+        Deletes *.log files older than -Days (default 90) from the RelaxedIT log folder.
+    #>
+    [CmdletBinding()]
+    param (
+        [int]$Days = 90,
+        [string]$Path = ""
+    )
+    if (-not $Path)
+    {
+        $Path = Get-RelaxedITLogDir
+    }
+    if (-not (Test-Path -Path $Path))
+    {
+        return 0
+    }
+    $limit = (Get-Date).AddDays(-$Days)
+    $old = @(Get-ChildItem -Path $Path -Filter "*.log" -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $limit })
+    foreach ($file in $old)
+    {
+        Remove-Item -Path $file.FullName -Force -ErrorAction SilentlyContinue
+    }
+    return $old.Count
 }
 function Write-RelaxedIT
 {
@@ -135,7 +206,7 @@ function Write-RelaxedIT
     param (
         [Parameter()]
         [string]$logtext,
-        [string]$logfilepath = "c:\temp\ps\default.log",
+        [string]$logfilepath = "",
         [string]$ForegroundColor = "green", #compat only to Write-Host
         [string]$Color = "green", #compat only to Write-Host #todo add alias!
         [int]$level = 0,
@@ -173,22 +244,27 @@ function Write-RelaxedIT
 
     if (-not $relaxedlog)
     {
-
-        $psscript = $MyInvocation.MyCommand.Name + "_" + (Get-LogDateFileString) + ".log"
-        # logPath = "$logfilepath\$psscript.log"
-        $logfilepath = $logfilepath -replace "default.log", $psscript
-        Set-EnvVar -name "relaxedlog" -value $logfilepath
-        $baseDirectory = Split-Path -Path $logfilepath
-
-        if (-not (Test-Path -Path $baseDirectory))
+        if (-not $logfilepath)
         {
-            New-Item -ItemType Directory -Path $baseDirectory -Force | Out-Null
-            Write-Host "Base directory created: $baseDirectory"
+            $logfilepath = Join-Path (Get-RelaxedITLogDir) "default.log"
         }
+        $psscript = $MyInvocation.MyCommand.Name + "_" + (Get-LogDateFileString) + ".log"
+        $logfilepath = $logfilepath -replace "default\.log", $psscript
+        Set-EnvVar -name "relaxedlog" -value $logfilepath
+    }
+    elseif (-not $logfilepath)
+    {
+        # bugfix: before, every line after the first one went to the parameter default (c:\temp\ps\default.log)
+        $logfilepath = $relaxedlog
     }
 
     if ($relaxedlog -ne "nolog")
     {
+        $baseDirectory = Split-Path -Path $logfilepath
+        if ($baseDirectory -and -not (Test-Path -Path $baseDirectory))
+        {
+            New-Item -ItemType Directory -Path $baseDirectory -Force | Out-Null
+        }
         # Logtext in die Datei schreiben
         try
         {

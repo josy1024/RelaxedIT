@@ -1,35 +1,370 @@
 ﻿# RelaxedIT.Update
 
+# ---------------------------------------------------------------------------------------------
+# constants
+# ---------------------------------------------------------------------------------------------
+$script:RelaxedITRoot = if ($env:ProgramData) { Join-Path $env:ProgramData "RelaxedIT" } else { Join-Path ([System.IO.Path]::GetTempPath()) "RelaxedIT" }
+# order matters: core module first, RelaxedIT.Update last (it is the one running right now)
+$script:RelaxedITModules = @("RelaxedIT", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Update")
+$script:RelaxedITTaskName = "RelaxedIT Update Task"
+$script:RelaxedITTaskPath = "\RelaxedIT\"
 
 function Test-RelaxedIT.Update
 {
     Write-RelaxedIT -logtext "Test-RelaxedIT.Update v0.0.99"
 }
 
-function RelaxedIT.Update.All
+# ---------------------------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------------------------
+function Get-RelaxedITPwshPath
 {
-    param (
-        [string]$Scope = "AllUsers"
-    )
-
-    if ($Scope -eq "AllUsers")
+    <#
+    .SYNOPSIS
+        Full path to pwsh 7. Never rely on PATH: right after "choco install pwsh" the current process still has the old PATH.
+    #>
+    if ($env:ProgramFiles)
     {
-        if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator"))
+        $default = Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
+        if (Test-Path -Path $default)
         {
-            Write-RelaxedIT -logtext "[ERR] Please run this script as an administrator or -`$scope CurrentUser"
-            return
+            return $default
         }
     }
+    $cmd = Get-Command pwsh -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd)
+    {
+        return $cmd.Source
+    }
+    return $null
+}
 
-    #Update-Module -Name "RelaxedIT*" -Force -Scope AllUsers
+function Get-RelaxedITChocoPath
+{
+    if ($env:ProgramData)
+    {
+        $default = Join-Path $env:ProgramData "chocolatey\bin\choco.exe"
+        if (Test-Path -Path $default)
+        {
+            return $default
+        }
+    }
+    $cmd = Get-Command choco -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd)
+    {
+        return $cmd.Source
+    }
+    return $null
+}
 
-    #Fallback to install and update
-    Update-RelaxedITModuleAndRemoveOld -ModuleNames @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.EnergySaver", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdparty")
-    Write-RelaxedIT -logtext "RelaxedIT.Update.All RelaxedIT modules updated and old versions removed."
+function Get-RelaxedITClientConfig
+{
+    <#
+    .SYNOPSIS
+        Local client settings from C:\ProgramData\RelaxedIT\relaxedit.json, merged over safe defaults.
+    .DESCRIPTION
+        ring               0 = gets new RelaxedIT versions immediately (admin/test PCs), 1 = delayed (default, customers)
+        ringDelayHours     minimum age of a PowerShell Gallery release before ring 1 installs it (default 48)
+        moduleUpdateHours  how often the RelaxedIT modules update themselves (default 72)
+        patchIntervalHours how often 3rd party apps get patched (default 8)
+    #>
+    [CmdletBinding()]
+    param (
+        [string]$Path = (Join-Path $script:RelaxedITRoot "relaxedit.json")
+    )
 
-    # not reliable/hangs?!?
-    # Update-PSResource Az -Scope AllUsers -Confirm:$true
-    # Write-RelaxedIT -logtext "RelaxedIT.Update.All DONE"
+    $cfg = [ordered]@{
+        ring               = 1
+        ringDelayHours     = 48
+        moduleUpdateHours  = 72
+        patchIntervalHours = 8
+    }
+
+    if (Test-Path -Path $Path)
+    {
+        try
+        {
+            $json = Get-Content -Path $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            foreach ($p in $json.PSObject.Properties)
+            {
+                $cfg[$p.Name] = $p.Value
+            }
+        }
+        catch
+        {
+            Write-RelaxedIT -logtext "[WRN] Get-RelaxedITClientConfig: ""$Path"" unreadable, using defaults: $($_.Exception.Message)"
+        }
+    }
+    return [pscustomobject]$cfg
+}
+
+function Set-RelaxedITClientConfig
+{
+    <#
+    .SYNOPSIS
+        Writes single values to relaxedit.json, keeps the rest. Example: Set-RelaxedITClientConfig -Ring 0
+    #>
+    [CmdletBinding()]
+    param (
+        [ValidateRange(0, 1)]
+        [int]$Ring = -1,
+        [int]$RingDelayHours = -1,
+        [string]$Path = (Join-Path $script:RelaxedITRoot "relaxedit.json")
+    )
+
+    $current = [ordered]@{}
+    if (Test-Path -Path $Path)
+    {
+        try
+        {
+            $json = Get-Content -Path $Path -Raw | ConvertFrom-Json
+            foreach ($p in $json.PSObject.Properties) { $current[$p.Name] = $p.Value }
+        }
+        catch { }
+    }
+    if ($Ring -ge 0) { $current["ring"] = $Ring }
+    if ($RingDelayHours -ge 0) { $current["ringDelayHours"] = $RingDelayHours }
+
+    $dir = Split-Path -Path $Path
+    if (-not (Test-Path -Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    ([pscustomobject]$current) | ConvertTo-Json | Set-Content -Path $Path -Encoding UTF8
+    Write-RelaxedIT -logtext "[INF] client config written: ""$Path"" ring=$($current["ring"])"
+}
+
+function Invoke-RelaxedITStep
+{
+    <#
+    .SYNOPSIS
+        Runs one step in its own try/catch so a broken step never stops the next one.
+    #>
+    param (
+        [string]$Name,
+        [scriptblock]$Script
+    )
+    try
+    {
+        Write-RelaxedIT -logtext "[STEP] $Name"
+        & $Script
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[ERR] step ""$Name"": $($_.Exception.Message)" -ForegroundColor Red
+        Write-RelaxedIT -logtext ("" + $_.ScriptStackTrace) -ForegroundColor Red
+    }
+}
+
+function Invoke-RelaxedITChildProcess
+{
+    <#
+    .SYNOPSIS
+        Runs a command in a fresh pwsh process, waits with timeout, kills the whole tree on timeout.
+        Returns the exit code (0 = ok), -1 on timeout.
+    #>
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Command,
+        [int]$TimeoutMinutes = 60,
+        [string]$Name = "child"
+    )
+
+    $pwsh = Get-RelaxedITPwshPath
+    if (-not $pwsh)
+    {
+        throw "pwsh 7 not found"
+    }
+    $wrapped = "try { $Command; exit 0 } catch { Write-Error `$_; exit 1 }"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped))
+
+    $p = Start-Process -FilePath $pwsh -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded" -PassThru -WindowStyle Hidden
+    $null = $p.Handle # needed so ExitCode is populated
+    if (-not $p.WaitForExit($TimeoutMinutes * 60 * 1000))
+    {
+        Write-RelaxedIT -logtext "[ERR] $Name did not finish within $TimeoutMinutes min -> killing process tree" -ForegroundColor Red
+        try { $p.Kill($true) } catch { try { $p.Kill() } catch { } }
+        return -1
+    }
+    Write-RelaxedIT -logtext "[INF] $Name finished with exit code $($p.ExitCode)"
+    return $p.ExitCode
+}
+
+# ---------------------------------------------------------------------------------------------
+# self update of the RelaxedIT modules
+# ---------------------------------------------------------------------------------------------
+function Select-RelaxedITModuleVersion
+{
+    <#
+    .SYNOPSIS
+        Picks the newest gallery version a client is allowed to install.
+    .DESCRIPTION
+        Ring 0 takes the newest release. Ring 1 only takes releases that are at least -DelayHours old,
+        so a broken or malicious release hits the admin PCs first and can be pulled before customers get it.
+        Prerelease versions (not parseable as [version]) are ignored.
+    .EXAMPLE
+        Select-RelaxedITModuleVersion -Candidates (Find-Module RelaxedIT -AllVersions) -Ring 1 -DelayHours 48
+    #>
+    param (
+        [object[]]$Candidates,
+        [int]$Ring = 1,
+        [int]$DelayHours = 48,
+        [datetime]$Now = (Get-Date)
+    )
+
+    $minAgeHours = if ($Ring -le 0) { 0 } else { $DelayHours }
+    $eligible = foreach ($c in @($Candidates))
+    {
+        if ($null -eq $c) { continue }
+        $parsed = $null
+        if (-not [version]::TryParse([string]$c.Version, [ref]$parsed)) { continue }
+        if ($minAgeHours -gt 0)
+        {
+            if (-not $c.PublishedDate) { continue }
+            if (($Now - [datetime]$c.PublishedDate).TotalHours -lt $minAgeHours) { continue }
+        }
+        [pscustomobject]@{ Version = $parsed; PublishedDate = $c.PublishedDate }
+    }
+    return ($eligible | Sort-Object -Property Version -Descending | Select-Object -First 1)
+}
+
+function Test-RelaxedITModuleImport
+{
+    <#
+    .SYNOPSIS
+        Imports one module version in a separate pwsh process. $true when it loads without error.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Version
+    )
+    $code = Invoke-RelaxedITChildProcess -Name "import-test $Name $Version" -TimeoutMinutes 10 `
+        -Command "Import-Module -Name '$Name' -RequiredVersion '$Version' -Force -ErrorAction Stop"
+    return ($code -eq 0)
+}
+
+function Remove-RelaxedITOldModuleVersion
+{
+    <#
+    .SYNOPSIS
+        Keeps the newest -Keep versions (default 2 = current + N-1 as fallback for the bootstrap) and removes the rest.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Name,
+        [int]$Keep = 2
+    )
+    $all = @(Get-InstalledModule -Name $Name -AllVersions -ErrorAction SilentlyContinue | Sort-Object -Property { [version]$_.Version } -Descending)
+    foreach ($old in ($all | Select-Object -Skip $Keep))
+    {
+        try
+        {
+            Uninstall-Module -Name $Name -RequiredVersion $old.Version -Force -ErrorAction Stop
+            Write-RelaxedIT -logtext "[INF] removed old version ""$($old.Version)"" of ""$Name"""
+        }
+        catch
+        {
+            Write-RelaxedIT -logtext "[WRN] could not remove ""$Name"" $($old.Version): $($_.Exception.Message)"
+        }
+    }
+}
+
+Function Update-RelaxedITModuleAndRemoveOld
+{
+    <#
+    .SYNOPSIS
+        Updates the RelaxedIT modules safely: ring delay, only when newer, verify import, rollback, keep N-1.
+    .OUTPUTS
+        $true when every module is fine, $false when at least one failed (caller does not set its timestamp then).
+    #>
+    param (
+        [string[]]$ModuleNames = $script:RelaxedITModules,
+        [string]$Scope = "AllUsers",
+        [int]$Ring = -1,
+        [int]$DelayHours = -1,
+        [int]$Keep = 2
+    )
+
+    $cfg = Get-RelaxedITClientConfig
+    if ($Ring -lt 0) { $Ring = [int]$cfg.ring }
+    if ($DelayHours -lt 0) { $DelayHours = [int]$cfg.ringDelayHours }
+
+    $allOk = $true
+    foreach ($ModuleName in $ModuleNames)
+    {
+        try
+        {
+            $candidates = @(Find-Module -Name $ModuleName -AllVersions -Repository PSGallery -ErrorAction Stop)
+            $target = Select-RelaxedITModuleVersion -Candidates $candidates -Ring $Ring -DelayHours $DelayHours
+            if (-not $target)
+            {
+                Write-RelaxedIT -logtext "[SKIP] ""$ModuleName"": no release old enough for ring $Ring ($DelayHours h)"
+                continue
+            }
+
+            $current = Get-InstalledModule -Name $ModuleName -AllVersions -ErrorAction SilentlyContinue |
+                Sort-Object -Property { [version]$_.Version } -Descending | Select-Object -First 1
+
+            if ($current -and ([version]$current.Version -ge $target.Version))
+            {
+                Write-RelaxedIT -logtext "[SKIP] ""$ModuleName"" $($current.Version) is up to date (ring $Ring target $($target.Version))"
+            }
+            else
+            {
+                $from = if ($current) { $current.Version } else { "none" }
+                Write-RelaxedIT -logtext "[Updating] ""$ModuleName"" $from -> $($target.Version) (ring $Ring)"
+                Install-Module -Name $ModuleName -RequiredVersion $target.Version.ToString() -Scope $Scope -Force -AllowClobber -ErrorAction Stop
+
+                if (-not (Test-RelaxedITModuleImport -Name $ModuleName -Version $target.Version.ToString()))
+                {
+                    Write-RelaxedIT -logtext "[ERR] ""$ModuleName"" $($target.Version) does not import -> rollback to $from" -ForegroundColor Red
+                    Uninstall-Module -Name $ModuleName -RequiredVersion $target.Version.ToString() -Force -ErrorAction SilentlyContinue
+                    $allOk = $false
+                    continue
+                }
+            }
+
+            Remove-RelaxedITOldModuleVersion -Name $ModuleName -Keep $Keep
+        }
+        catch
+        {
+            Write-RelaxedIT -logtext "[ERR] update of ""$ModuleName"" failed: $($_.Exception.Message)" -ForegroundColor Red
+            $allOk = $false
+        }
+    }
+    return $allOk
+}
+
+function RelaxedIT.Update.All
+{
+    <#
+    .SYNOPSIS
+        Self update of all RelaxedIT modules. With -MaxHours it runs at most every X hours (timestamp only set on success).
+    #>
+    param (
+        [string]$Scope = "AllUsers",
+        [int]$MaxHours = 0,
+        [string]$LastrunTime = (Join-Path $script:RelaxedITRoot "Update.Modules.json")
+    )
+
+    if ($Scope -eq "AllUsers" -and -not (Test-RelaxedITAdmin))
+    {
+        Write-RelaxedIT -logtext "[ERR] Please run this script as an administrator or -`$scope CurrentUser"
+        return $false
+    }
+
+    if ($MaxHours -gt 0 -and -not (Compare-LastRun -LastrunTime $LastrunTime -maxHours $MaxHours))
+    {
+        return $true
+    }
+
+    $ok = Update-RelaxedITModuleAndRemoveOld -Scope $Scope
+    if ($ok)
+    {
+        Update-LastRunTime -LastrunTime $LastrunTime
+        Write-RelaxedIT -logtext "RelaxedIT.Update.All: modules up to date."
+    }
+    else
+    {
+        Write-RelaxedIT -logtext "[WRN] RelaxedIT.Update.All: at least one module failed, retry at next run." -ForegroundColor Yellow
+    }
+    return $ok
 }
 
 function Compare-LastRun
@@ -84,7 +419,7 @@ function Update-LastRunTime
     $folderPath = Split-Path $LastrunTime
     if (-not (Test-Path $folderPath))
     {
-        New-Item -ItemType Directory -Path $folderPath -Force
+        New-Item -ItemType Directory -Path $folderPath -Force | Out-Null
     }
 
     # Update the timestamp in the file
@@ -96,6 +431,169 @@ function Update-LastRunTime
     Write-RelaxedIT -LogText  "Timestamp updated to ""$timestampData"" at File: ""$LastrunTime""."
 }
 
+
+# ---------------------------------------------------------------------------------------------
+# installation pieces: folder ACL, bootstrap, scheduled task (all idempotent, used by installer AND self-heal)
+# ---------------------------------------------------------------------------------------------
+function Set-RelaxedITRootAcl
+{
+    <#
+    .SYNOPSIS
+        C:\ProgramData\RelaxedIT: SYSTEM + Administrators full, Users read only.
+    .DESCRIPTION
+        The SYSTEM task executes bootstrap.ps1 and loads DLLs from this folder. With the default ProgramData ACL
+        a normal user may create files there, which would be a privilege escalation path.
+    #>
+    param (
+        [string]$Path = $script:RelaxedITRoot
+    )
+    if (-not (Test-Path -Path $Path))
+    {
+        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    }
+    # well known SIDs, language independent: S-1-5-18 SYSTEM, S-1-5-32-544 Administrators, S-1-5-32-545 Users
+    $out = & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /C /Q 2>&1
+    if ($LASTEXITCODE -ne 0)
+    {
+        Write-RelaxedIT -logtext "[WRN] icacls ""$Path"" rc $LASTEXITCODE : $out" -ForegroundColor Yellow
+        return $false
+    }
+    return $true
+}
+
+function Get-RelaxedITBootstrapVersion
+{
+    param ([string]$Path)
+    if (-not (Test-Path -Path $Path)) { return 0 }
+    $line = Get-Content -Path $Path -TotalCount 5 | Where-Object { $_ -match '^#\s*BootstrapVersion:\s*(\d+)' } | Select-Object -First 1
+    if ($line -and ($line -match '^#\s*BootstrapVersion:\s*(\d+)'))
+    {
+        return [int]$Matches[1]
+    }
+    return 0
+}
+
+function Install-RelaxedITBootstrap
+{
+    <#
+    .SYNOPSIS
+        Copies bootstrap.ps1 from the module to C:\ProgramData\RelaxedIT. Only replaces an existing one when the module
+        ships a higher BootstrapVersion that parses without errors (or with -Force).
+    #>
+    param (
+        [switch]$Force,
+        [string]$Destination = (Join-Path $script:RelaxedITRoot "bootstrap.ps1")
+    )
+    $source = Join-Path $PSScriptRoot "bootstrap.ps1"
+    if (-not (Test-Path -Path $source))
+    {
+        Write-RelaxedIT -logtext "[ERR] bootstrap.ps1 missing in module folder ""$PSScriptRoot""" -ForegroundColor Red
+        return $false
+    }
+
+    $srcVer = Get-RelaxedITBootstrapVersion -Path $source
+    $dstVer = Get-RelaxedITBootstrapVersion -Path $Destination
+    if (-not $Force -and (Test-Path -Path $Destination) -and $srcVer -le $dstVer)
+    {
+        return $true
+    }
+
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0)
+    {
+        Write-RelaxedIT -logtext "[ERR] bootstrap.ps1 v$srcVer has parse errors, keeping v$dstVer" -ForegroundColor Red
+        return $false
+    }
+
+    $dir = Split-Path -Path $Destination
+    if (-not (Test-Path -Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Copy-Item -Path $source -Destination "$Destination.new" -Force
+    Move-Item -Path "$Destination.new" -Destination $Destination -Force
+    Write-RelaxedIT -logtext "[INF] bootstrap.ps1 v$dstVer -> v$srcVer installed: ""$Destination"""
+    return $true
+}
+
+function Register-RelaxedITTask
+{
+    <#
+    .SYNOPSIS
+        Creates or replaces the SYSTEM task in one step (Register -Force). Never unregisters first:
+        if registering failed after an unregister, the client would have no task at all.
+    .DESCRIPTION
+        Triggers: hourly, at startup, at logon. The real intervals (8 h patching, 72 h self update) are
+        decided by timestamps inside RelaxedIT.Update.Task, so a PC that is only on for an hour catches up.
+    #>
+    $bootstrap = Join-Path $script:RelaxedITRoot "bootstrap.ps1"
+    $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $action = New-ScheduledTaskAction -Execute $powershell `
+        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$bootstrap`""
+
+    # no RepetitionDuration = repeat indefinitely (Windows 10 / Server 2016 and newer)
+    $hourly = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date.AddMinutes(20)) -RepetitionInterval (New-TimeSpan -Hours 1)
+    $startup = New-ScheduledTaskTrigger -AtStartup -RandomDelay (New-TimeSpan -Minutes 10)
+    $logon = New-ScheduledTaskTrigger -AtLogOn -RandomDelay (New-TimeSpan -Minutes 10)
+
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -RunOnlyIfNetworkAvailable -DontStopOnIdleEnd `
+        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 3) `
+        -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 15)
+
+    $principal = New-ScheduledTaskPrincipal -UserId "S-1-5-18" -LogonType ServiceAccount -RunLevel Highest
+
+    try
+    {
+        Register-ScheduledTask -TaskName $script:RelaxedITTaskName -TaskPath $script:RelaxedITTaskPath `
+            -Description "RelaxedIT: self update + 3rd party patching (runs bootstrap.ps1)" `
+            -Action $action -Trigger $hourly, $startup, $logon -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
+        Write-RelaxedIT -logtext "[INF] scheduled task ""$($script:RelaxedITTaskPath)$($script:RelaxedITTaskName)"" registered."
+        return $true
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext ("[ERR] Could not register scheduled task: " + $_.Exception.Message) -ForegroundColor Red
+        return $false
+    }
+}
+
+function RelaxedIT.Update.Task.Install
+{
+    # kept for compatibility (older installers call this name)
+    Register-RelaxedITTask
+}
+
+function Test-RelaxedITTask
+{
+    <#
+    .SYNOPSIS
+        $true when the task exists, is enabled, runs the bootstrap and has all 3 triggers.
+    #>
+    $task = Get-ScheduledTask -TaskName $script:RelaxedITTaskName -TaskPath $script:RelaxedITTaskPath -ErrorAction SilentlyContinue
+    if (-not $task) { return $false }
+    if ($task.State -eq "Disabled") { return $false }
+    if (-not ($task.Actions | Where-Object { $_.Arguments -match "bootstrap\.ps1" })) { return $false }
+    if (@($task.Triggers).Count -lt 3) { return $false }
+    return $true
+}
+
+function Repair-RelaxedITInstallation
+{
+    <#
+    .SYNOPSIS
+        Self heal, runs on every task run: folder ACL, bootstrap, scheduled task.
+    #>
+    $null = Set-RelaxedITRootAcl
+    $null = Install-RelaxedITBootstrap
+    if (-not (Test-RelaxedITTask))
+    {
+        Write-RelaxedIT -logtext "[REPAIR] scheduled task missing or changed -> register again" -ForegroundColor Yellow
+        $null = Register-RelaxedITTask
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# resources (choco, pwsh, Az modules)
+# ---------------------------------------------------------------------------------------------
 function RelaxedIT.Resources.Install
 {
     param (
@@ -105,16 +603,21 @@ function RelaxedIT.Resources.Install
     # Define the modules to check and install
     $modules = @("Az.Resources", "Az.Storage", "AzTable", "PSWindowsUpdate")
 
-
     #DAUERT EWIG => CHOCO! Install-Package Azure.Data.Tables -ProviderName NuGet -Scope $Scope -Force -Confirm:$false -ErrorAction SilentlyContinue
 
     foreach ($module in $modules)
     {
-        # Check if the module is installed
         if (-not (Get-Module -ListAvailable -Name $module))
         {
             Write-RelaxedIT -LogText  "Module '$module' is not installed. Installing now..."
-            Install-Module -Name $module -Force -Scope $Scope
+            try
+            {
+                Install-Module -Name $module -Force -Scope $Scope -AllowClobber -ErrorAction Stop
+            }
+            catch
+            {
+                Write-RelaxedIT -LogText "[ERR] Install-Module $module : $($_.Exception.Message)" -ForegroundColor Red
+            }
         }
         else
         {
@@ -122,197 +625,259 @@ function RelaxedIT.Resources.Install
         }
     }
 
-    if (!(test-path -path "C:\ProgramData\chocolatey"))
+    if (-not (Get-RelaxedITChocoPath))
     {
-        Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+        Write-RelaxedIT -LogText "[INF] installing chocolatey"
+        Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
     }
 
-    # TODO: test pwsh7 installed or pwsh7 shell?
-    if (!(test-path -path "C:\Program Files\PowerShell\7\pwsh.exe"))
+    if (-not (Get-RelaxedITPwshPath))
     {
-        choco install pwsh -y
+        $choco = Get-RelaxedITChocoPath
+        if ($choco)
+        {
+            Write-RelaxedIT -LogText "[INF] installing pwsh 7 via choco"
+            & $choco install pwsh -y --no-progress | Out-Null
+        }
+        else
+        {
+            Write-RelaxedIT -LogText "[ERR] choco missing, cannot install pwsh 7" -ForegroundColor Red
+        }
     }
-
 }
 # https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-how-to-use-powershell
 
 function RelaxedIT.Resources.OneclickInstall
 {
+    <#
+    .SYNOPSIS
+        Full client setup, idempotent (safe to run again). Returns $true when the smoke test is green.
+    #>
     param (
         [string]$Scope = "AllUsers"
     )
-    RelaxedIT.Resources.Install -Scope $Scope
 
-    try
+    $null = Invoke-RelaxedITStep "Resources (choco, pwsh, Az modules)" { RelaxedIT.Resources.Install -Scope $Scope }
+    $null = Invoke-RelaxedITStep "Folder ACL" { $null = Set-RelaxedITRootAcl }
+
+    $pwsh = Get-RelaxedITPwshPath
+    if ($pwsh)
     {
-        & pwsh -NoProfile -Command "Import-Module RelaxedIT; RelaxedIT.Update.All -Scope '$Scope'"
+        $null = Invoke-RelaxedITStep "RelaxedIT modules" {
+            & $pwsh -NoProfile -ExecutionPolicy Bypass -Command "Import-Module RelaxedIT.Update; `$null = RelaxedIT.Update.All -Scope '$Scope'" | Out-Host
+        }
+        $null = Invoke-RelaxedITStep "AzLog packages" {
+            & $pwsh -NoProfile -ExecutionPolicy Bypass -Command "Import-Module RelaxedIT.AzLog; Install-RelaxedITAzLogPackage" | Out-Host
+        }
     }
-    catch
+    else
     {
-        Write-RelaxedIT -LogText ("[ERR] Could not run RelaxedIT.Update.All: " + $_.Exception.Message) -ForegroundColor Red
+        Write-RelaxedIT -logtext "[ERR] pwsh 7 missing - modules and AzLog skipped" -ForegroundColor Red
     }
 
-    try
-    {
-        & pwsh -NoProfile -Command "Import-Module RelaxedIT; RelaxedIT.Update.Task"
-    }
-    catch
-    {
-        Write-RelaxedIT -LogText ("[ERR] Could not run RelaxedIT.Update.Task: " + $_.Exception.Message) -ForegroundColor Red
-    }
+    $null = Invoke-RelaxedITStep "Bootstrap" { $null = Install-RelaxedITBootstrap -Force }
+    $null = Invoke-RelaxedITStep "Scheduled task" { $null = Register-RelaxedITTask }
 
-    try
+    $result = Test-RelaxedITInstallation
+    if ($result)
     {
-        & pwsh -NoProfile -Command "Import-Module RelaxedIT; RelaxedIT.Update.Task.Install"
+        $null = Invoke-RelaxedITStep "First run (background)" {
+            $null = Start-ScheduledTask -TaskName $script:RelaxedITTaskName -TaskPath $script:RelaxedITTaskPath
+            Write-RelaxedIT -logtext "[INF] first run started in background. Logs: ""$(Join-Path $script:RelaxedITRoot 'logs')"""
+        }
     }
-    catch
-    {
-        Write-RelaxedIT -LogText ("[ERR] Could not run RelaxedIT.Update.Task.Install: " + $_.Exception.Message) -ForegroundColor Red
-    }
+    return $result
 }
 
-function RelaxedIT.Update.Task
+function Test-RelaxedITInstallation
 {
+    <#
+    .SYNOPSIS
+        Smoke test of a client. Prints one line per check and returns $true when no check failed.
+        Warnings (e.g. Azure logging not configured) do not fail the test.
+    #>
+    [CmdletBinding()]
     param (
-        [string]$LastrunTime = "C:\ProgramData\RelaxedIT\Update.Task.json",
-        [int]$writemode = 1,
-        [int]$maxhours = 72
+        [switch]$PassThru
     )
 
+    $checks = New-Object System.Collections.Generic.List[object]
+    function Add-Check([string]$Name, [bool]$Ok, [string]$Detail = "", [string]$Level = "ERR")
+    {
+        $checks.Add([pscustomobject]@{ Check = $Name; Ok = $Ok; Level = $(if ($Ok) { "OK" } else { $Level }); Detail = $Detail })
+    }
 
+    Add-Check "running elevated" (Test-RelaxedITAdmin)
 
-    # Run the RelaxedIT.Update.All command
+    $pwsh = Get-RelaxedITPwshPath
+    Add-Check "pwsh 7" ([bool]$pwsh) "$pwsh"
+
+    $choco = Get-RelaxedITChocoPath
+    Add-Check "chocolatey" ([bool]$choco) "$choco"
+
+    foreach ($m in @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.3rdParty", "RelaxedIT.AzLog", "RelaxedIT.Tools"))
+    {
+        $latest = Get-Module -ListAvailable -Name $m -ErrorAction SilentlyContinue | Sort-Object -Property Version -Descending | Select-Object -First 1
+        if (-not $latest)
+        {
+            Add-Check "module $m" $false "not installed"
+            continue
+        }
+        if ($latest.ModuleBase -notlike "$env:ProgramFiles*")
+        {
+            Add-Check "module $m" $false "installed outside Program Files (CurrentUser?) - SYSTEM task cannot see it: $($latest.ModuleBase)"
+            continue
+        }
+        $imports = if ($pwsh) { Test-RelaxedITModuleImport -Name $m -Version $latest.Version.ToString() } else { $false }
+        Add-Check "module $m" $imports "v$($latest.Version)"
+    }
+
+    $bootstrap = Join-Path $script:RelaxedITRoot "bootstrap.ps1"
+    $bootVer = Get-RelaxedITBootstrapVersion -Path $bootstrap
+    Add-Check "bootstrap.ps1" ($bootVer -gt 0) "v$bootVer"
+
+    Add-Check "scheduled task" (Test-RelaxedITTask) "$($script:RelaxedITTaskPath)$($script:RelaxedITTaskName)"
+
+    $usersCanWrite = $false
+    try
+    {
+        $acl = Get-Acl -Path $script:RelaxedITRoot
+        $usersCanWrite = [bool]($acl.Access | Where-Object {
+                $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq "S-1-5-32-545" -and
+                ($_.FileSystemRights.ToString() -match "Write|Modify|FullControl|CreateFiles")
+            })
+    }
+    catch { }
+    Add-Check "folder ACL (Users read only)" (-not $usersCanWrite) "$($script:RelaxedITRoot)"
+
+    $cfg = Get-RelaxedITClientConfig
+    Add-Check "client ring" $true "ring $($cfg.ring) (delay $($cfg.ringDelayHours) h)"
+
+    $azlog = Join-Path $script:RelaxedITRoot "azlog.json"
+    $azOk = $false
+    if (Test-Path -Path $azlog)
+    {
+        try { $azOk = -not ((Get-Content -Path $azlog -Raw | ConvertFrom-Json).sasToken -like "#*") } catch { }
+    }
+    Add-Check "Azure logging configured" $azOk "$azlog" "WRN"
+
+    foreach ($c in $checks)
+    {
+        $color = switch ($c.Level) { "OK" { "Green" } "WRN" { "Yellow" } default { "Red" } }
+        Write-RelaxedIT -logtext ("[{0}] {1} ({2})" -f $c.Level, $c.Check, $c.Detail) -ForegroundColor $color
+    }
+
+    $failed = @($checks | Where-Object { $_.Level -eq "ERR" })
+    if ($failed.Count -eq 0)
+    {
+        Write-RelaxedIT -logtext "[OK] RelaxedIT smoke test passed." -ForegroundColor Green
+    }
+    else
+    {
+        Write-RelaxedIT -logtext "[ERR] RelaxedIT smoke test: $($failed.Count) check(s) failed." -ForegroundColor Red
+    }
+
+    if ($PassThru) { return $checks }
+    return ($failed.Count -eq 0)
+}
+
+# ---------------------------------------------------------------------------------------------
+# the task itself (called by bootstrap.ps1 in pwsh 7)
+# ---------------------------------------------------------------------------------------------
+function RelaxedIT.Update.Task
+{
+    <#
+    .SYNOPSIS
+        One task run. Every step has its own try/catch. Self update always runs first, so a client can repair
+        itself even when the 3rd party part is broken.
+    .DESCRIPTION
+        1. lock (no parallel runs)            5. due? (patchIntervalHours, default 8) else ping "Skip"
+        2. self update (every 72 h)           6. 3rd party patching in child process, waited for
+        3. self heal (ACL, bootstrap, task)   7. timestamp + ping "Done" ONLY on success, else ping "Error" -> retry next hour
+        4. resources + log cleanup (72 h)     8. driver updates with timeout
+    #>
+    param (
+        [string]$LastrunTime = (Join-Path $script:RelaxedITRoot "Update.Task.json"),
+        [int]$writemode = 1,
+        [int]$maxhours = 0,
+        [int]$PatchTimeoutMinutes = 120,
+        [int]$DriverTimeoutMinutes = 20
+    )
+
+    $mutex = New-Object System.Threading.Mutex($false, "Global\RelaxedIT.UpdateTask")
+    $hasLock = $false
+    try { $hasLock = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+    if (-not $hasLock)
+    {
+        Write-RelaxedIT -logtext "[SKIP] another RelaxedIT.Update.Task is running."
+        $mutex.Dispose()
+        return
+    }
+
     try
     {
         Start-RelaxedLog -action "Update.Task"
-        Write-RelaxedIT -logtext "RelaxedIT.Update.All"
-        RelaxedIT.Update.All
-    }
-    catch
-    {
-        Write-RelaxedIT -logtext ("# RelaxedIT.Update.All(" + ($MyInvocation.ScriptName.Split("\")[-1]) + ") """ + $MyInvocation.MyCommand.Name + """: " + $MyInvocation.PSCommandPath + ": " + $_.Exception.Message + $_.Exception.ItemName)  -ForegroundColor red
-        Write-RelaxedIT -logtext ($_ | Format-List * -Force | Out-String) -ForegroundColor red
-    }
+        $cfg = Get-RelaxedITClientConfig
+        if ($maxhours -le 0) { $maxhours = [int]$cfg.patchIntervalHours }
+        Write-RelaxedIT -logtext "[START] RelaxedIT.Update.Task ring $($cfg.ring), patch every $maxhours h, self update every $($cfg.moduleUpdateHours) h"
 
-    try
-    {
-        Write-RelaxedIT -logtext "RelaxedIT.Resources.Install"
-        RelaxedIT.Resources.Install
-    }
-    catch
-    {
-        Write-RelaxedIT -logtext ("# RelaxedIT.Resources.Install(" + ($MyInvocation.ScriptName.Split("\")[-1]) + ") """ + $MyInvocation.MyCommand.Name + """: " + $MyInvocation.PSCommandPath + ": " + $_.Exception.Message + $_.Exception.ItemName)  -ForegroundColor red
-        Write-RelaxedIT -logtext ($_ | Format-List * -Force | Out-String) -ForegroundColor red
-    }
-
-    try
-    {
-        Write-RelaxedIT -logtext "RelaxedIT.AzLogPackage"
-        Install-RelaxedITAzLogPackage
-    }
-    catch
-    {
-        Write-RelaxedIT -logtext ("# RelaxedIT.Install-RelaxedITAzLogPackage(" + ($MyInvocation.ScriptName.Split("\")[-1]) + ") """ + $MyInvocation.MyCommand.Name + """: " + $MyInvocation.PSCommandPath + ": " + $_.Exception.Message + $_.Exception.ItemName)  -ForegroundColor red
-        Write-RelaxedIT -logtext ($_ | Format-List * -Force | Out-String) -ForegroundColor red
-    }
-
-    try
-    {
-        Write-RelaxedIT -logtext "Update.Task"
+        Invoke-RelaxedITStep "self update" { $null = RelaxedIT.Update.All -MaxHours ([int]$cfg.moduleUpdateHours) }
+        Invoke-RelaxedITStep "self heal" { Repair-RelaxedITInstallation }
+        Invoke-RelaxedITStep "resources" {
+            $resStamp = Join-Path $script:RelaxedITRoot "Resources.json"
+            if (Compare-LastRun -LastrunTime $resStamp -maxHours ([int]$cfg.moduleUpdateHours))
+            {
+                RelaxedIT.Resources.Install
+                Install-RelaxedITAzLogPackage
+                Update-LastRunTime -LastrunTime $resStamp
+            }
+        }
+        Invoke-RelaxedITStep "log cleanup" {
+            $removed = Remove-RelaxedITOldLogs -Days 90
+            if ($removed -gt 0) { Write-RelaxedIT -logtext "[INF] removed $removed old log file(s)" }
+        }
 
         if ($writemode -gt 1)
         {
             Write-RelaxedIT -LogText "Remove Timestamp file ""$LastrunTime""" -ForegroundColor Magenta
-            remove-item -Path $LastrunTime -ErrorAction silentlycontinue
+            Remove-Item -Path $LastrunTime -ErrorAction SilentlyContinue
         }
-        # Check if task should run using Compare-LastRun
-        if (-not (Compare-LastRun -LastrunTime $LastrunTime -maxHours ($maxhours)))
+
+        if (-not (Compare-LastRun -LastrunTime $LastrunTime -maxHours $maxhours))
         {
-            $ret = RelaxedIT.AzLog.Run.Ping -action "Skip"
+            Invoke-RelaxedITStep "ping skip" { $null = RelaxedIT.AzLog.Run.Ping -action "Skip" }
             return
         }
-        $ret = RelaxedIT.AzLog.Run.Ping -action "Start"
+        Invoke-RelaxedITStep "ping start" { $null = RelaxedIT.AzLog.Run.Ping -action "Start" }
+
+        $exitCode = Invoke-RelaxedITStep "3rd party patching" {
+            Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update" -TimeoutMinutes $PatchTimeoutMinutes `
+                -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update"
+        }
+
+        if ($exitCode -eq 0)
+        {
+            Update-LastRunTime -LastrunTime $LastrunTime
+            Invoke-RelaxedITStep "ping done" { $null = RelaxedIT.AzLog.Run.Ping -action "Done" }
+            Write-RelaxedIT -logtext "[DONE] 3rd party patching ok, timestamp updated."
+        }
+        else
+        {
+            Write-RelaxedIT -logtext "[WRN] 3rd party patching failed (exit $exitCode). Timestamp NOT updated -> retry at next trigger." -ForegroundColor Yellow
+            Invoke-RelaxedITStep "ping error" { $null = RelaxedIT.AzLog.Run.Ping -action "Error" }
+        }
+
+        Invoke-RelaxedITStep "driver updates" {
+            $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.WindowsDrivers" -TimeoutMinutes $DriverTimeoutMinutes `
+                -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.WindowsDrivers"
+        }
     }
-    catch
+    finally
     {
-        Write-RelaxedIT -logtext ("# Ping (" + ($MyInvocation.ScriptName.Split("\")[-1]) + ") """ + $MyInvocation.MyCommand.Name + """: " + $MyInvocation.PSCommandPath + ": " + $_.Exception.Message + $_.Exception.ItemName)  -ForegroundColor red
-        Write-RelaxedIT -logtext ($_ | Format-List * -Force | Out-String) -ForegroundColor red
+        try { $mutex.ReleaseMutex() } catch { }
+        $mutex.Dispose()
     }
-
-    try
-    {
-        #RelaxedIT.3rdParty.upgrade
-        Start-Process pwsh.exe -ArgumentList '-NoProfile -Command "Import-Module RelaxedIT.3rdParty; RelaxedIT.3rdParty.Update"'
-    }
-    catch
-    {
-        Write-RelaxedIT -logtext ("#     RelaxedIT.3rdParty.upgrade(" + ($MyInvocation.ScriptName.Split("\")[-1]) + ") """ + $MyInvocation.MyCommand.Name + """: " + $MyInvocation.PSCommandPath + ": " + $_.Exception.Message + $_.Exception.ItemName)  -ForegroundColor red
-        Write-RelaxedIT -logtext ($_ | Format-List * -Force | Out-String) -ForegroundColor red
-    }
-
-
-    # Update the timestamp
-    Update-LastRunTime -LastrunTime $LastrunTime
-
-    $ret = RelaxedIT.AzLog.Run.Ping -action "Done"
-    Write-RelaxedIT "Task completed and timestamp updated."
-
-    # TODO driver updates
-    RelaxedIT.3rdParty.WindowsDrivers
-
-    # 3rd party updates!
-    #    RelaxedIT.3rdParty.Update
 }
-
-function RelaxedIT.Update.Task.Install
-{
-
-    # Define the scheduled task name
-    $taskBaseName = "RelaxedIT Update Task"
-    $taskName = "RelaxedIT\$taskBaseName"
-    # Check if the task already exists and remove it
-    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)
-    {
-        Write-RelaxedIT "Task '$taskName' already exists. Removing it..."
-        Get-ScheduledTask -TaskName $taskName | Unregister-ScheduledTask -Confirm:$false
-        Write-RelaxedIT "Task '$taskName' has been removed."
-    }
-
-    $taskDescription = "Runs the RelaxedIT.Update.Task PowerShell command"
-    $taskCommand = "pwsh.exe"
-    $taskArguments = "-NoProfile -ExecutionPolicy Bypass -Command RelaxedIT.Update.Task"
-
-    # Create a daily trigger (run at 00:20)
-    $taskTriggerTime = (Get-Date).Date.AddHours(0).AddMinutes(20)
-    $trigger = New-ScheduledTaskTrigger -Daily -At $taskTriggerTime
-
-    # Create a reboot trigger with a random delay of up to 1 hour
-    $rebootTrigger = New-ScheduledTaskTrigger -AtStartup -RandomDelay (New-TimeSpan -Minutes 60)
-
-    # Create an action to run the PowerShell command
-    $action = New-ScheduledTaskAction -Execute $taskCommand -Argument $taskArguments
-
-    # (Optional) Set up the task to run with highest privileges (admin rights)
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -StartWhenAvailable -RunOnlyIfNetworkAvailable -DontStopOnIdleEnd `
-        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 1)
-
-    # Register the scheduled task
-    try
-    {
-        Register-ScheduledTask -TaskName $taskName -Description $taskDescription `
-            -Trigger $trigger, $rebootTrigger -Action $action -Settings $settings `
-            -User "SYSTEM" -RunLevel Highest
-
-        Write-RelaxedIT -logtext  "Scheduled task '$taskName' has been successfully created."
-    }
-    catch
-    {
-        Write-RelaxedIT -logtext ("[ERR] Could not register scheduled task: " + $_.Exception.Message) -ForegroundColor Red
-    }
-
-}
-# Define the scheduled task name and other parameters
 
 function RelaxedIT.Install.All
 {
@@ -340,53 +905,6 @@ function RelaxedIT.Install.All
         Write-RelaxedIT -logtext ("[ERR] RelaxedIT.Install.All failed: " + $_.Exception.Message) -ForegroundColor Red
     }
 }
-
-Function Update-RelaxedITModuleAndRemoveOld
-{
-    param (
-        [string[]]$ModuleNames,
-        [string]$Scope = 'AllUsers'
-    )
-
-    foreach ($ModuleName in $ModuleNames)
-    {
-        Write-RelaxedIT -logtext "Update-RelaxedITModuleAndRemoveOld Module: '$ModuleName'"
-
-        try
-        {
-            Install-Module -Name $ModuleName -Force -Scope $Scope -AllowClobber -ErrorAction Stop
-        }
-        catch
-        {
-            Write-RelaxedIT -logtext ("[ERR] Failed to install/update module $ModuleName " + $_.Exception.Message) -ForegroundColor Red
-            continue
-        }
-
-        try
-        {
-            $installed = Get-InstalledModule -Name $ModuleName -ErrorAction SilentlyContinue
-            if (-not $installed)
-            {
-                Write-RelaxedIT -logtext ("[WARN] Installed module $ModuleName not found after install.")
-                continue
-            }
-
-            $LatestVersion = $installed.Version
-
-            $older = Get-InstalledModule -Name $ModuleName -AllVersions | Where-Object { $_.Version -ne $LatestVersion }
-            foreach ($old in $older)
-            {
-                Write-RelaxedIT -logtext  "Removing old version: ""$($old.Version)"" of module ""$ModuleName"""
-                try { Uninstall-Module -Name $ModuleName -RequiredVersion $old.Version -Force -ErrorAction SilentlyContinue } catch { Write-RelaxedIT -logtext ("[WARN] Could not remove old version: " + $_.Exception.Message) -ForegroundColor Yellow }
-            }
-        }
-        catch
-        {
-            Write-RelaxedIT -logtext ("[ERR] Error while cleaning old versions of $ModuleName " + $_.Exception.Message) -ForegroundColor Red
-        }
-    }
-}
-
 
 function Test-RelaxedITCompareLastRun
 {

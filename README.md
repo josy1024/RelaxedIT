@@ -20,6 +20,22 @@ This module contain Modules and cmdlets to Inventory Devices and Manage 3rd Part
 Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://raw.githubusercontent.com/josy1024/RelaxedIT/refs/heads/main/install.ps1'))
 ```
 
+Admin / test PC (ring 0, gets new RelaxedIT releases immediately; default ring 1 waits 48 h):
+
+```powershell
+& ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://raw.githubusercontent.com/josy1024/RelaxedIT/refs/heads/main/install.ps1'))) -Ring 0
+```
+
+The installer restarts itself elevated if needed, is safe to run again and ends with a smoke test.
+Check a client any time with `Import-Module RelaxedIT.Update; Test-RelaxedITInstallation`.
+How it works: [docs/spec-3rdparty-patching.md](docs/spec-3rdparty-patching.md)
+
+## Tests
+
+```powershell
+Invoke-Pester -Path ./tests
+```
+
 Published to PowershellGallery: https://www.powershellgallery.com/packages?q=relaxedIT
 
 ## Module Management
