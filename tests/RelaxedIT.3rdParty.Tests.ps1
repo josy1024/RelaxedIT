@@ -1,4 +1,4 @@
-#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+﻿#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
 
 BeforeAll {
     $repo = Split-Path -Parent $PSScriptRoot
@@ -24,7 +24,7 @@ Describe "ConvertFrom-RelaxedITWingetTable" {
             "Notepad++ (64-bit x64)    Notepad++.Notepad++      8.7          8.7.4        winget",
             "2 upgrades available."
         )
-        $rows = ConvertFrom-RelaxedITWingetTable -Lines $lines
+        $rows = @(ConvertFrom-RelaxedITWingetTable -Lines $lines)
         $rows.Count | Should -Be 2
         $rows[0].Id | Should -Be "Mozilla.Firefox.de"
         $rows[0].Name | Should -Be "Mozilla Firefox (x64 de)"
@@ -40,7 +40,8 @@ Describe "ConvertFrom-RelaxedITWingetTable" {
             "VLC media player VideoLAN.VLC     3.0.20   3.0.21     winget"
         )
         # column starts come from the header, so a name that runs into the next column still splits at the header position
-        $rows = ConvertFrom-RelaxedITWingetTable -Lines $lines
+        # @(): in Windows PowerShell 5.1 a single PSCustomObject has no .Count
+        $rows = @(ConvertFrom-RelaxedITWingetTable -Lines $lines)
         $rows.Count | Should -Be 1
         $rows[0].Available | Should -Be "3.0.21"
     }
@@ -52,7 +53,7 @@ Describe "ConvertFrom-RelaxedITWingetTable" {
             "7-Zip 24.08 (x64)  7zip.7zip                    24.08      24.09     winget",
             "Steuer 2025        ARP\Machine\X64\Steuer2025   1.0"
         )
-        $rows = ConvertFrom-RelaxedITWingetTable -Lines $lines
+        $rows = @(ConvertFrom-RelaxedITWingetTable -Lines $lines)
         $rows.Count | Should -Be 2
         $rows[1].Id | Should -Be "ARP\Machine\X64\Steuer2025"
         $rows[1].Source | Should -Be ""
