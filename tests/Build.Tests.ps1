@@ -1,0 +1,29 @@
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+
+BeforeAll {
+    $script:repo = Split-Path -Parent $PSScriptRoot
+    $script:out = Join-Path ([System.IO.Path]::GetTempPath()) ("relaxedit-build-" + [guid]::NewGuid())
+}
+
+AfterAll {
+    Remove-Item -Path $script:out -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Describe "build.ps1" {
+    It "manifests in the repo export exactly the top level functions of each psm1" {
+        { & (Join-Path $script:repo "build.ps1") -CheckExports | Out-Null } | Should -Not -Throw
+    }
+
+    It "builds all modules into an out folder with the given version, repo stays unchanged" {
+        $before = (Import-PowerShellDataFile -Path (Join-Path $script:repo "RelaxedIT/RelaxedIT.psd1")).ModuleVersion
+        & (Join-Path $script:repo "build.ps1") -Version 9.8.7 -OutDir $script:out | Out-Null
+
+        foreach ($name in @("RelaxedIT", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Update"))
+        {
+            (Import-PowerShellDataFile -Path (Join-Path $script:out "$name/$name.psd1")).ModuleVersion | Should -Be "9.8.7"
+        }
+        Get-Content -Raw -Path (Join-Path $script:out "RelaxedIT/RelaxedIT.psm1") | Should -Match '\$ver = "9\.8\.7"'
+        Test-Path (Join-Path $script:out "RelaxedIT.Update/bootstrap.ps1") | Should -BeTrue
+        (Import-PowerShellDataFile -Path (Join-Path $script:repo "RelaxedIT/RelaxedIT.psd1")).ModuleVersion | Should -Be $before
+    }
+}
