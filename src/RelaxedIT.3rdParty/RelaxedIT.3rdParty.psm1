@@ -1,130 +1,1036 @@
-﻿function RelaxedIT.3rdParty.Update {
+﻿# RelaxedIT.3rdParty
+# Must stay compatible with Windows PowerShell 5.1: the user notify task runs in powershell.exe (System.Speech, WinForms).
+# No ternary, no ??, no -Parallel, no `e.
+
+# ---------------------------------------------------------------------------------------------
+# paths + constants
+# ---------------------------------------------------------------------------------------------
+$script:RelaxedITRoot = if ($env:ProgramData) { Join-Path $env:ProgramData "RelaxedIT" } else { Join-Path ([System.IO.Path]::GetTempPath()) "RelaxedIT" }
+$script:DataDir = Join-Path $script:RelaxedITRoot "3rdParty"
+$script:NotifyTaskName = "RelaxedIT Notify"
+$script:NotifyTaskPath = "\RelaxedIT\"
+
+# winget return codes, see https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md
+$script:WingetBusyCodes = @(-1978334975, -1978334973, -1978334959)      # INSTALL_PACKAGE_IN_USE, INSTALL_FILE_IN_USE, INSTALL_PACKAGE_IN_USE_BY_APPLICATION
+$script:WingetRebootCodes = @(-1978334967, -1978334966, -1978334965)    # REBOOT_REQUIRED_TO_FINISH, REBOOT_REQUIRED_FOR_INSTALL, REBOOT_INITIATED
+$script:WingetNoUpdateCodes = @(-1978335189, -1978335212)               # UPDATE_NOT_APPLICABLE, NO_APPLICATIONS_FOUND
+$script:WingetPinnedCodes = @(-1978335128)                              # PACKAGE_IS_PINNED
+# choco: 0 ok, 1641/3010 ok + reboot, 350 reboot pending (nothing done)
+$script:ChocoRebootCodes = @(1641, 3010, 350)
+
+# ---------------------------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------------------------
+function ConvertTo-RelaxedITDate
+{
+    param ($Value)
+    if ($null -eq $Value -or "$Value" -eq "") { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    try
+    {
+        return [datetime]::Parse([string]$Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    }
+    catch
+    {
+        return $null
+    }
+}
+
+function Write-RelaxedITJsonFile
+{
+    <#
+    .SYNOPSIS
+        Atomic JSON write (tmp + move), so a reader never sees half a file.
+    #>
     param (
-        [string]$config = "C:\ProgramData\RelaxedIT\3rdParty.json",
-         [string]$uninstallConfig = "C:\ProgramData\RelaxedIT\3rdPartyUninstallPrograms.json"
+        [Parameter(Mandatory = $true)]$InputObject,
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$Depth = 6
+    )
+    $dir = Split-Path -Path $Path
+    if ($dir -and -not (Test-Path -Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$Path.tmp"
+    $InputObject | ConvertTo-Json -Depth $Depth | Set-Content -Path $tmp -Encoding UTF8
+    Move-Item -Path $tmp -Destination $Path -Force
+}
+
+function Get-RelaxedIT3rdPartyConfig
+{
+    <#
+    .SYNOPSIS
+        Module default 3rdParty.json merged with the optional local C:\ProgramData\RelaxedIT\3rdParty.json.
+    .DESCRIPTION
+        The local file used to be a copy of the default that never got updated. Now the module default is always the
+        base and the local file only adds/overrides apps (matched by choco or winget id) and excludeWinget entries.
+        The old format ("programs": [{id, params}]) is still read: params are taken over.
+    #>
+    param (
+        [string]$LocalPath = (Join-Path $script:RelaxedITRoot "3rdParty.json"),
+        [string]$DefaultPath = (Join-Path $PSScriptRoot "3rdParty.json")
     )
 
+    $apps = New-Object System.Collections.Generic.List[object]
+    $exclude = New-Object System.Collections.Generic.List[string]
 
-    #enable Optional Windows Updates
-
-    try {
-       # Ensure the registry path exists
-       if (-not (Test-Path "HKLM:\Software\Policies\Microsoft\Windows\WindowsUpdate")) {
-            New-Item -Path "HKLM:\Software\Policies\Microsoft\Windows\WindowsUpdate" -Force | Out-Null
-       }
-       # Set the registry values
-       Set-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows\WindowsUpdate" -Name "AllowOptionalContent" -Value 2 -Type DWord
-       Set-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows\WindowsUpdate" -Name "SetAllowOptionalContent" -Value 2 -Type DWord
-
-        # Delete the 'ExcludeWUDriversInQualityUpdate' value
-        Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" -Name "ExcludeWUDriversInQualityUpdate" -ErrorAction SilentlyContinue
-
-        # Set 'SearchOrderConfig' to 1
-        New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching" -Force | Out-Null
-        Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching" -Name "SearchOrderConfig" -Value 1 -Type DWord
-
-        # Set 'ExcludeWUDrivers' to 0
-        New-Item -Path "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\PolicyState" -Force | Out-Null
-        Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\PolicyState" -Name "ExcludeWUDrivers" -Value 0 -Type DWord
-
-    }
-    catch {
-        <#Do this if a terminating exception happens#>
-        Write-RelaxedIT "An error occurred while applying registry settings: $_"
-        # Optional: log to a file
-        # Add-Content -Path "$env:TEMP\RegistryUpdateError.log" -Value "$(Get-Date): $_"
-    }
-
-
-    # uninstall first
-    if (Test-path -path $uninstallConfig)
+    foreach ($path in @($DefaultPath, $LocalPath))
     {
-        $uninstallList = (Get-Content -Path $uninstallConfig | ConvertFrom-Json).programs
-
-        if (-not $uninstallList) {
-            Write-RelaxedIT "[ERR] No programs defined in the uninstall configuration file ""$uninstallConfig""."
-            return
+        if (-not $path -or -not (Test-Path -Path $path)) { continue }
+        try
+        {
+            $json = Get-Content -Path $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch
+        {
+            Write-RelaxedIT -logtext "[WRN] 3rdParty config ""$path"" unreadable: $($_.Exception.Message)"
+            continue
         }
 
-        # Loop through each program and uninstall
-        foreach ($program in $uninstallList) {
-            $id = $program.id
+        $entries = @()
+        if ($json.apps) { $entries += @($json.apps) }
+        if ($json.programs)
+        {
+            # legacy format
+            foreach ($p in @($json.programs)) { $entries += [pscustomobject]@{ choco = $p.id; params = $p.params } }
+        }
 
-            if ($id) {
-                Write-RelaxedIT "[Uninstalling]: ""$id"""
-                & "C:\ProgramData\chocolatey\choco.exe" uninstall -y $id
-            } else {
-                Write-RelaxedIT "[WRN] Program ID is missing in the uninstall configuration file."
+        foreach ($e in $entries)
+        {
+            $existing = $null
+            foreach ($a in $apps)
+            {
+                if (($e.choco -and $a.choco -eq $e.choco) -or ($e.winget -and $a.winget -eq $e.winget)) { $existing = $a; break }
+            }
+            if ($existing)
+            {
+                foreach ($prop in @("choco", "winget", "process", "params"))
+                {
+                    if ($e.PSObject.Properties[$prop] -and $e.$prop) { $existing.$prop = $e.$prop }
+                }
+            }
+            else
+            {
+                $apps.Add([pscustomobject]@{
+                        choco   = [string]$e.choco
+                        winget  = [string]$e.winget
+                        process = @($e.process | Where-Object { $_ })
+                        params  = [string]$e.params
+                    })
             }
         }
+        foreach ($x in @($json.excludeWinget)) { if ($x) { $exclude.Add([string]$x) } }
     }
 
-    if (!(test-path -path $config ))
-    {   $base = (Get-Module RelaxedIT.3rdParty).ModuleBase
-        Test-AndCreatePath -Path (Get-BasePath -Path $config)
-        copy-item -Path (join-path $base "3rdParty.json") -Destination $config
-        Write-RelaxedIT "[INF]: copy default config: ""$config"""
+    return [pscustomobject]@{ apps = $apps.ToArray(); excludeWinget = $exclude.ToArray() }
+}
+
+function Find-RelaxedIT3rdPartyApp
+{
+    <#
+    .SYNOPSIS
+        Config entry for a package: choco exact id, winget id equal or "<configured>.<suffix>" (Mozilla.Firefox.de).
+    #>
+    param (
+        [object[]]$Apps,
+        [string]$Engine,
+        [string]$Id
+    )
+    foreach ($a in @($Apps))
+    {
+        if ($Engine -eq "choco" -and $a.choco -and $a.choco -eq $Id) { return $a }
+        if ($Engine -eq "winget" -and $a.winget -and ($Id -eq $a.winget -or $Id -like ($a.winget + ".*"))) { return $a }
     }
+    return $null
+}
 
+# ---------------------------------------------------------------------------------------------
+# choco
+# ---------------------------------------------------------------------------------------------
+function Get-RelaxedIT3rdPartyChocoPath
+{
+    $p = Join-Path $env:ProgramData "chocolatey\bin\choco.exe"
+    if (Test-Path -Path $p) { return $p }
+    $legacy = Join-Path $env:ProgramData "chocolatey\choco.exe"
+    if (Test-Path -Path $legacy) { return $legacy }
+    return $null
+}
 
-    # Load program list from JSON config
-    $programList = (Get-RelaxedITConfig -Config $config).programs
+function ConvertFrom-RelaxedITChocoOutdated
+{
+    param ([string[]]$Lines)
+    foreach ($line in @($Lines))
+    {
+        $parts = "$line".Split("|")
+        if ($parts.Count -lt 3 -or -not $parts[0].Trim()) { continue }
+        [pscustomobject]@{
+            Engine    = "choco"
+            Id        = $parts[0].Trim()
+            Name      = $parts[0].Trim()
+            Current   = $parts[1].Trim()
+            Available = $parts[2].Trim()
+            Pinned    = ($parts.Count -gt 3 -and $parts[3].Trim() -eq "true")
+        }
+    }
+}
 
-    if (-not $programList) {
-        Write-RelaxedIT "[ERR] No programs defined in the configuration file."
+function Get-RelaxedITChocoOutdated
+{
+    $choco = Get-RelaxedIT3rdPartyChocoPath
+    if (-not $choco) { throw "choco not installed" }
+    $out = & $choco outdated --limit-output 2>$null
+    if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2)
+    {
+        # choco outdated: 0 = nothing outdated (with enhanced exit codes 2 = outdated found)
+        throw "choco outdated exit code $LASTEXITCODE"
+    }
+    return @(ConvertFrom-RelaxedITChocoOutdated -Lines $out)
+}
+
+function Get-RelaxedITChocoInstalled
+{
+    $choco = Get-RelaxedIT3rdPartyChocoPath
+    if (-not $choco) { return @() }
+    $out = & $choco list --limit-output 2>$null
+    $result = foreach ($line in @($out))
+    {
+        $parts = "$line".Split("|")
+        if ($parts.Count -ge 2 -and $parts[0].Trim()) { [pscustomobject]@{ Id = $parts[0].Trim(); Version = $parts[1].Trim() } }
+    }
+    return @($result)
+}
+
+# ---------------------------------------------------------------------------------------------
+# winget
+# ---------------------------------------------------------------------------------------------
+function Get-RelaxedITWingetPath
+{
+    <#
+    .SYNOPSIS
+        winget.exe also for SYSTEM (not on PATH there): newest DesktopAppInstaller folder in WindowsApps.
+    #>
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    if (-not $env:ProgramFiles) { return $null }
+    $pattern = Join-Path $env:ProgramFiles "WindowsApps\Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe\winget.exe"
+    $found = @(Resolve-Path -Path $pattern -ErrorAction SilentlyContinue | ForEach-Object {
+            $folder = Split-Path -Leaf (Split-Path -Parent $_.Path)
+            $ver = $null
+            $null = [version]::TryParse(($folder -split "_")[1], [ref]$ver)
+            [pscustomobject]@{ Path = $_.Path; Version = $ver }
+        } | Sort-Object -Property Version -Descending)
+    if ($found.Count -gt 0) { return $found[0].Path }
+    return $null
+}
+
+function ConvertFrom-RelaxedITWingetTable
+{
+    <#
+    .SYNOPSIS
+        Parses the text table of "winget upgrade" / "winget list". Language independent: uses the dash line and the
+        column start positions of the header line (Name, Id, Version, [Available], [Source]).
+    #>
+    param ([string[]]$Lines)
+
+    # winget writes progress with carriage returns: keep only what is after the last `r
+    $clean = @($Lines | ForEach-Object { ("$_" -split "`r")[-1] })
+    $result = New-Object System.Collections.Generic.List[object]
+
+    for ($i = 1; $i -lt $clean.Count; $i++)
+    {
+        if ($clean[$i] -notmatch '^-{10,}\s*$') { continue }
+        $header = $clean[$i - 1]
+        $starts = @(0)
+        for ($c = 1; $c -lt $header.Length; $c++)
+        {
+            if ($header[$c] -ne ' ' -and $header[$c - 1] -eq ' ') { $starts += $c }
+        }
+        if ($starts.Count -lt 3) { continue }
+
+        $names = switch ($starts.Count)
+        {
+            3 { @("Name", "Id", "Version") }
+            4 { @("Name", "Id", "Version", "Source") }
+            default { @("Name", "Id", "Version", "Available", "Source") }
+        }
+
+        for ($r = $i + 1; $r -lt $clean.Count; $r++)
+        {
+            $row = $clean[$r]
+            if ([string]::IsNullOrWhiteSpace($row) -or $row.Length -le $starts[1]) { break }
+            $obj = [ordered]@{ Name = ""; Id = ""; Version = ""; Available = ""; Source = "" }
+            for ($k = 0; $k -lt $names.Count -and $k -lt $starts.Count; $k++)
+            {
+                $from = $starts[$k]
+                if ($from -ge $row.Length) { continue }
+                $to = if ($k + 1 -lt $starts.Count) { [Math]::Min($starts[$k + 1], $row.Length) } else { $row.Length }
+                $obj[$names[$k]] = $row.Substring($from, $to - $from).Trim()
+            }
+            if ($obj.Id) { $result.Add([pscustomobject]$obj) }
+        }
+    }
+    return $result.ToArray()
+}
+
+function Invoke-RelaxedITWinget
+{
+    param ([string[]]$Arguments)
+    $exe = Get-RelaxedITWingetPath
+    if (-not $exe) { throw "winget not available" }
+    $prevEncoding = [Console]::OutputEncoding
+    try
+    {
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        $out = & $exe @Arguments 2>&1 | ForEach-Object { "$_" }
+        return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Lines = @($out) }
+    }
+    finally
+    {
+        [Console]::OutputEncoding = $prevEncoding
+    }
+}
+
+function Get-RelaxedITWingetOutdated
+{
+    $r = Invoke-RelaxedITWinget -Arguments @("upgrade", "--accept-source-agreements", "--disable-interactivity")
+    $rows = ConvertFrom-RelaxedITWingetTable -Lines $r.Lines
+    $result = foreach ($row in $rows)
+    {
+        if (-not $row.Available) { continue }
+        [pscustomobject]@{ Engine = "winget"; Id = $row.Id; Name = $row.Name; Current = $row.Version; Available = $row.Available; Pinned = $false }
+    }
+    return @($result)
+}
+
+# ---------------------------------------------------------------------------------------------
+# decisions (pure functions, covered by Pester)
+# ---------------------------------------------------------------------------------------------
+function Get-RelaxedITUpgradeResult
+{
+    <#
+    .SYNOPSIS
+        Maps an exit code to ok | reboot | busy | nothing | pinned | failed.
+    #>
+    param (
+        [string]$Engine,
+        [int]$ExitCode
+    )
+    if ($ExitCode -eq 0) { return "ok" }
+    if ($Engine -eq "winget")
+    {
+        if ($script:WingetBusyCodes -contains $ExitCode) { return "busy" }
+        if ($script:WingetRebootCodes -contains $ExitCode) { return "reboot" }
+        if ($script:WingetNoUpdateCodes -contains $ExitCode) { return "nothing" }
+        if ($script:WingetPinnedCodes -contains $ExitCode) { return "pinned" }
+        return "failed"
+    }
+    if ($script:ChocoRebootCodes -contains $ExitCode) { return "reboot" }
+    return "failed"
+}
+
+function Get-RelaxedIT3rdPartyEscalationLevel
+{
+    <#
+    .SYNOPSIS
+        0 = silent, 1 = popup, 2 = popup + voice.
+        Missed tries 1-2 silent, from the 3rd popup, after 3 days voice as well.
+    #>
+    param (
+        [int]$BusyCount,
+        $FirstBusy,
+        [datetime]$Now = (Get-Date),
+        [int]$PopupAfterTries = 3,
+        [int]$VoiceAfterDays = 3
+    )
+    if ($BusyCount -lt $PopupAfterTries) { return 0 }
+    $first = ConvertTo-RelaxedITDate $FirstBusy
+    if ($first -and ($Now - $first).TotalDays -ge $VoiceAfterDays) { return 2 }
+    return 1
+}
+
+function Get-RelaxedITRebootEscalationLevel
+{
+    <#
+    .SYNOPSIS
+        Pending reboot: silent for 3 days, then popup, from day 5 popup + voice. Never reboots by itself.
+    #>
+    param (
+        $Since,
+        [datetime]$Now = (Get-Date)
+    )
+    $s = ConvertTo-RelaxedITDate $Since
+    if (-not $s) { return 0 }
+    $days = ($Now - $s).TotalDays
+    if ($days -ge 5) { return 2 }
+    if ($days -ge 3) { return 1 }
+    return 0
+}
+
+function Update-RelaxedIT3rdPartyPending
+{
+    <#
+    .SYNOPSIS
+        Updates the pending list (apps waiting for an update) with the result of one try.
+    #>
+    param (
+        [System.Collections.IList]$Pending,
+        [Parameter(Mandatory = $true)]$Item,
+        [string]$Result,
+        [string[]]$Process = @(),
+        [datetime]$Now = (Get-Date)
+    )
+    $entry = $null
+    foreach ($p in $Pending) { if ($p.engine -eq $Item.Engine -and $p.id -eq $Item.Id) { $entry = $p; break } }
+
+    if ($Result -in @("ok", "reboot", "nothing"))
+    {
+        if ($entry) { $Pending.Remove($entry) | Out-Null }
         return
     }
+    if ($Result -eq "pinned") { return }
 
-    # Query Chocolatey once and match the configured package IDs against the actual outdated list.
-    $outdatedPackages = @()
-    try {
-        $outdatedOutput = & "C:\ProgramData\chocolatey\choco.exe" outdated --limit-output 2>$null
-        if ($LASTEXITCODE -eq 0 -and $outdatedOutput) {
-            $outdatedPackages = @(
-                $outdatedOutput |
-                    ConvertFrom-Csv -Delimiter '|' -Header packagename,currentversion,availableversion,pinned |
-                    Where-Object { $_.packagename } |
-                    ForEach-Object { $_.packagename.Trim() }
-            )
+    if (-not $entry)
+    {
+        $entry = [pscustomobject]@{
+            engine = $Item.Engine; id = $Item.Id; name = $Item.Name
+            current = $Item.Current; available = $Item.Available
+            busyCount = 0; firstBusy = $Now.ToString("o"); lastTry = $null; lastResult = $null
+            process = @(); level = 0
+        }
+        $Pending.Add($entry) | Out-Null
+    }
+    $entry.busyCount = [int]$entry.busyCount + 1
+    $entry.lastTry = $Now.ToString("o")
+    $entry.lastResult = $Result
+    $entry.available = $Item.Available
+    $entry.process = @($Process)
+    $entry.level = Get-RelaxedIT3rdPartyEscalationLevel -BusyCount $entry.busyCount -FirstBusy $entry.firstBusy -Now $Now
+}
+
+function Get-RelaxedIT3rdPartyPingPong
+{
+    <#
+    .SYNOPSIS
+        Ids that were "successfully" updated 3+ times within -Days: usually two engines fighting over one app.
+    #>
+    param (
+        [object[]]$History,
+        [int]$Days = 3,
+        [int]$Threshold = 3,
+        [datetime]$Now = (Get-Date)
+    )
+    $limit = $Now.AddDays(-$Days)
+    $recent = @($History | Where-Object { $_.Result -eq "ok" -and (ConvertTo-RelaxedITDate $_.Time) -ge $limit })
+    return @($recent | Group-Object -Property Id | Where-Object { $_.Count -ge $Threshold } | ForEach-Object { $_.Name })
+}
+
+function Select-RelaxedIT3rdPartyRequests
+{
+    <#
+    .SYNOPSIS
+        Only ids that are already on SYSTEM's own pending list are accepted from user written request files.
+    #>
+    param (
+        [string[]]$RequestedIds,
+        [object[]]$Pending
+    )
+    $known = @($Pending | ForEach-Object { $_.id })
+    return @($RequestedIds | Where-Object { $_ -and ($known -contains $_) } | Select-Object -Unique)
+}
+
+function Test-RelaxedITVoiceAllowed
+{
+    <#
+    .SYNOPSIS
+        Voice only 08:00-19:59 and at most once per day.
+    #>
+    param (
+        [datetime]$Now = (Get-Date),
+        $LastSpoken,
+        [int]$FromHour = 8,
+        [int]$ToHour = 20
+    )
+    if ($Now.Hour -lt $FromHour -or $Now.Hour -ge $ToHour) { return $false }
+    $last = ConvertTo-RelaxedITDate $LastSpoken
+    if ($last -and $last.Date -eq $Now.Date) { return $false }
+    return $true
+}
+
+# ---------------------------------------------------------------------------------------------
+# state, history, inventory
+# ---------------------------------------------------------------------------------------------
+function Get-RelaxedIT3rdPartyState
+{
+    param ([string]$Path = (Join-Path $script:DataDir "state.json"))
+    $state = [pscustomobject]@{ updated = $null; pending = @(); rebootPendingSince = $null; rebootLevel = 0; warnings = @(); lastRun = $null }
+    if (Test-Path -Path $Path)
+    {
+        try
+        {
+            $json = Get-Content -Path $Path -Raw | ConvertFrom-Json
+            foreach ($p in $json.PSObject.Properties) { $state | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force }
+        }
+        catch
+        {
+            Write-RelaxedIT -logtext "[WRN] state.json unreadable, starting fresh: $($_.Exception.Message)"
         }
     }
-    catch {
-        Write-RelaxedIT "[WRN] Unable to query Chocolatey outdated package list: $($_.Exception.Message)"
+    $state.pending = @($state.pending | Where-Object { $_ })
+    return $state
+}
+
+function Add-RelaxedIT3rdPartyHistory
+{
+    param (
+        [object[]]$Rows,
+        [string]$Path = (Join-Path $script:DataDir "history.csv"),
+        [int]$KeepDays = 90
+    )
+    $all = New-Object System.Collections.Generic.List[object]
+    if (Test-Path -Path $Path)
+    {
+        try { foreach ($r in @(Import-Csv -Path $Path)) { $all.Add($r) } } catch { }
+    }
+    foreach ($r in @($Rows)) { if ($r) { $all.Add($r) } }
+    $limit = (Get-Date).AddDays(-$KeepDays)
+    $keep = @($all | Where-Object { (ConvertTo-RelaxedITDate $_.Time) -ge $limit })
+    $dir = Split-Path -Path $Path
+    if (-not (Test-Path -Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if ($keep.Count -gt 0)
+    {
+        $keep | Select-Object Time, Engine, Id, Name, From, To, Result, ExitCode | Export-Csv -Path "$Path.tmp" -NoTypeInformation -Encoding UTF8
+        Move-Item -Path "$Path.tmp" -Destination $Path -Force
+    }
+    return $keep
+}
+
+function Export-RelaxedIT3rdPartyInventory
+{
+    <#
+    .SYNOPSIS
+        Local software inventory: inventory.json + inventory.csv (choco packages + everything winget sees, incl. non winget apps).
+    #>
+    param ([string]$Dir = $script:DataDir)
+
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($c in (Get-RelaxedITChocoInstalled))
+    {
+        $items.Add([pscustomobject]@{ Name = $c.Id; Id = $c.Id; Version = $c.Version; Available = ""; Source = "choco" })
+    }
+    try
+    {
+        $r = Invoke-RelaxedITWinget -Arguments @("list", "--accept-source-agreements", "--disable-interactivity")
+        foreach ($row in (ConvertFrom-RelaxedITWingetTable -Lines $r.Lines))
+        {
+            $source = if ($row.Source) { $row.Source } else { "local" }
+            $items.Add([pscustomobject]@{ Name = $row.Name; Id = $row.Id; Version = $row.Version; Available = $row.Available; Source = $source })
+        }
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[WRN] inventory: winget list failed: $($_.Exception.Message)"
     }
 
-    # Loop through each program and execute the Chocolatey upgrade command
-    foreach ($program in $programList) {
-        $id = $program.id
-        $params = $program.params
-        $normalizedId = $id.Trim().ToLowerInvariant()
-        $isOutdated = @($outdatedPackages | Where-Object {
-            $_.Trim().ToLowerInvariant() -eq $normalizedId
-        }).Count -gt 0
+    $inventory = [pscustomobject]@{ computer = $env:COMPUTERNAME; updated = (Get-Date).ToString("o"); count = $items.Count; software = $items.ToArray() }
+    Write-RelaxedITJsonFile -InputObject $inventory -Path (Join-Path $Dir "inventory.json") -Depth 4
+    $items | Export-Csv -Path (Join-Path $Dir "inventory.csv") -NoTypeInformation -Encoding UTF8
+    return $items.Count
+}
 
-        if ($isOutdated) {
-            Write-RelaxedIT "[Upgrading]: ""$id"" is outdated, upgrading now..."
-            if ($params) {
-                & "C:\ProgramData\chocolatey\choco.exe" upgrade -y $id -params $params
-            } else {
-                & "C:\ProgramData\chocolatey\choco.exe" upgrade -y $id
+function Test-RelaxedITPendingReboot
+{
+    $keys = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
+    )
+    foreach ($k in $keys) { if (Test-Path -Path $k) { return $true } }
+    return $false
+}
+
+function Set-RelaxedIT3rdPartyDataAcl
+{
+    <#
+    .SYNOPSIS
+        3rdParty data folder inherits "Users read" from C:\ProgramData\RelaxedIT. Only request\ is user writable.
+    #>
+    $req = Join-Path $script:DataDir "request"
+    if (-not (Test-Path -Path $req)) { New-Item -ItemType Directory -Path $req -Force | Out-Null }
+    $out = & icacls.exe $req /grant "*S-1-5-32-545:(OI)(CI)M" /C /Q 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-RelaxedIT -logtext "[WRN] icacls request folder rc $LASTEXITCODE : $out" }
+}
+
+function Read-RelaxedIT3rdPartyRequests
+{
+    <#
+    .SYNOPSIS
+        Reads (and deletes) the user request files. Returns the raw ids; filtering happens against the pending list.
+    #>
+    param ([string]$Dir = (Join-Path $script:DataDir "request"))
+    $ids = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -Path $Dir)) { return @() }
+    foreach ($f in @(Get-ChildItem -Path $Dir -Filter "*.json" -File -ErrorAction SilentlyContinue | Select-Object -First 50))
+    {
+        try
+        {
+            if ($f.Length -lt 4096)
+            {
+                $r = Get-Content -Path $f.FullName -Raw | ConvertFrom-Json
+                if ($r.id) { $ids.Add([string]$r.id) }
             }
-        } else {
-            Write-RelaxedIT "[Skipping]: ""$id"" is already up-to-date."
         }
+        catch { }
+        Remove-Item -Path $f.FullName -Force -ErrorAction SilentlyContinue
+    }
+    return $ids.ToArray()
+}
 
+function Test-RelaxedIT3rdPartyRequestPending
+{
+    $dir = Join-Path $script:DataDir "request"
+    return [bool](Get-ChildItem -Path $dir -Filter "*.json" -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+}
+
+function Set-RelaxedITWindowsUpdateOptions
+{
+    # unchanged from before: optional content + driver updates via Windows Update
+    try
+    {
+        if (-not (Test-Path "HKLM:\Software\Policies\Microsoft\Windows\WindowsUpdate"))
+        {
+            New-Item -Path "HKLM:\Software\Policies\Microsoft\Windows\WindowsUpdate" -Force | Out-Null
+        }
+        Set-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows\WindowsUpdate" -Name "AllowOptionalContent" -Value 2 -Type DWord
+        Set-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows\WindowsUpdate" -Name "SetAllowOptionalContent" -Value 2 -Type DWord
+        Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" -Name "ExcludeWUDriversInQualityUpdate" -ErrorAction SilentlyContinue
+        New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching" -Force | Out-Null
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching" -Name "SearchOrderConfig" -Value 1 -Type DWord
+        New-Item -Path "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\PolicyState" -Force | Out-Null
+        Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\PolicyState" -Name "ExcludeWUDrivers" -Value 0 -Type DWord
+    }
+    catch
+    {
+        Write-RelaxedIT "An error occurred while applying registry settings: $_"
+    }
+}
+
+function Invoke-RelaxedIT3rdPartyUninstall
+{
+    param ([string]$UninstallConfig)
+    if (-not (Test-Path -Path $UninstallConfig)) { return }
+    $choco = Get-RelaxedIT3rdPartyChocoPath
+    $list = @()
+    try { $list = @((Get-Content -Path $UninstallConfig -Raw | ConvertFrom-Json).programs) } catch { }
+    if ($list.Count -eq 0)
+    {
+        # bugfix: this used to "return" and skipped the whole update
+        Write-RelaxedIT "[WRN] No programs defined in the uninstall configuration file ""$UninstallConfig"" - skipping uninstall."
+        return
+    }
+    foreach ($program in $list)
+    {
+        if ($program.id -and $choco)
+        {
+            Write-RelaxedIT "[Uninstalling]: ""$($program.id)"""
+            & $choco uninstall -y $program.id --no-progress | Out-Null
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# main (SYSTEM)
+# ---------------------------------------------------------------------------------------------
+function RelaxedIT.3rdParty.Update
+{
+    <#
+    .SYNOPSIS
+        Patches everything installed: choco first, then winget (without the apps choco manages).
+        Open apps are skipped and escalated (state.json -> user notify task). Writes state, status, inventory, history.
+    .PARAMETER OnlyRequested
+        Only the apps the user asked for via the popup ("Ja"). Used by the hourly task between the 8 h runs.
+    #>
+    param (
+        [string]$config = (Join-Path $script:RelaxedITRoot "3rdParty.json"),
+        [string]$uninstallConfig = (Join-Path $script:RelaxedITRoot "3rdPartyUninstallPrograms.json"),
+        [switch]$OnlyRequested,
+        [string]$DataDir = $script:DataDir
+    )
+
+    $now = Get-Date
+    $statePath = Join-Path $DataDir "state.json"
+    $state = Get-RelaxedIT3rdPartyState -Path $statePath
+    $pending = New-Object System.Collections.ArrayList
+    foreach ($p in @($state.pending)) { $null = $pending.Add($p) }
+
+    $requested = @(Select-RelaxedIT3rdPartyRequests -RequestedIds (Read-RelaxedIT3rdPartyRequests -Dir (Join-Path $DataDir "request")) -Pending $pending)
+    if ($OnlyRequested -and $requested.Count -eq 0)
+    {
+        Write-RelaxedIT "[SKIP] no valid user requests."
+        return
+    }
+    if ($requested.Count -gt 0) { Write-RelaxedIT "[INF] user requested now: $($requested -join ', ')" }
+
+    if (-not $OnlyRequested)
+    {
+        Set-RelaxedITWindowsUpdateOptions
+        Invoke-RelaxedIT3rdPartyUninstall -UninstallConfig $uninstallConfig
     }
 
+    $cfg = Get-RelaxedIT3rdPartyConfig -LocalPath $config
+    $publicDesktop = Join-Path $env:PUBLIC "Desktop"
+    $linksBefore = @(Get-ChildItem -Path $publicDesktop -Filter "*.lnk" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
 
-    # error handling for untested apps
-    # Write-RelaxedIT "[Upgrading]: upgrading all ..."
-    # & "C:\ProgramData\chocolatey\choco.exe" upgrade -y $id
-    # winget upgrade --all --include-unknown -i
-    # winget upgrade $package --include-unknown --silent --accept-source-agreements --accept-package-agreements  --uninstall-previous
-    #
+    # --- discover
+    $outdated = New-Object System.Collections.Generic.List[object]
+    $enginesOk = 0
+    $enginesTried = 0
 
-    #clean desktop from shortcuts
-    Get-ChildItem -Path "C:\Users\Public\Desktop" -Filter "*.lnk" | foreach-object {
-        Remove-Item -Path $_.Fullname
+    $enginesTried++
+    try
+    {
+        foreach ($o in (Get-RelaxedITChocoOutdated)) { $outdated.Add($o) }
+        $enginesOk++
+    }
+    catch { Write-RelaxedIT "[WRN] choco: $($_.Exception.Message)" }
+
+    if (Get-RelaxedITWingetPath)
+    {
+        $enginesTried++
+        try
+        {
+            $chocoInstalled = @(Get-RelaxedITChocoInstalled | ForEach-Object { $_.Id })
+            foreach ($o in (Get-RelaxedITWingetOutdated))
+            {
+                $app = Find-RelaxedIT3rdPartyApp -Apps $cfg.apps -Engine "winget" -Id $o.Id
+                if ($app -and $app.choco -and ($chocoInstalled -contains $app.choco))
+                {
+                    Write-RelaxedIT "[SKIP] winget ""$($o.Id)"": managed by choco ""$($app.choco)"""
+                    continue
+                }
+                $excluded = $false
+                foreach ($x in $cfg.excludeWinget) { if ($o.Id -eq $x -or $o.Id -like "$x.*") { $excluded = $true } }
+                if ($excluded) { Write-RelaxedIT "[SKIP] winget ""$($o.Id)"": excludeWinget"; continue }
+                $outdated.Add($o)
+            }
+            $enginesOk++
+        }
+        catch { Write-RelaxedIT "[WRN] winget: $($_.Exception.Message)" }
+    }
+    else
+    {
+        Write-RelaxedIT "[INF] winget not available, choco only."
+    }
+
+    if ($OnlyRequested)
+    {
+        $filtered = @($outdated | Where-Object { $requested -contains $_.Id })
+        $outdated = New-Object System.Collections.Generic.List[object]
+        foreach ($f in $filtered) { $outdated.Add($f) }
+    }
+
+    # --- upgrade one by one (= "upgrade all", but with busy check + history per app)
+    $history = New-Object System.Collections.Generic.List[object]
+    $rebootNeeded = $false
+    $choco = Get-RelaxedIT3rdPartyChocoPath
+
+    foreach ($item in $outdated)
+    {
+        $app = Find-RelaxedIT3rdPartyApp -Apps $cfg.apps -Engine $item.Engine -Id $item.Id
+        $processes = @()
+        if ($app) { $processes = @($app.process) }
+        $exitCode = ""
+
+        if ($item.Pinned)
+        {
+            $result = "pinned"
+        }
+        elseif ($processes.Count -gt 0 -and (Get-Process -Name $processes -ErrorAction SilentlyContinue))
+        {
+            $result = "busy"
+            Write-RelaxedIT "[BUSY] ""$($item.Id)"" is running ($($processes -join ', ')) - next try at next run"
+        }
+        else
+        {
+            Write-RelaxedIT "[Upgrading] $($item.Engine) ""$($item.Id)"" $($item.Current) -> $($item.Available)"
+            if ($item.Engine -eq "choco")
+            {
+                $chocoArgs = @("upgrade", $item.Id, "-y", "--no-progress")
+                if ($app -and $app.params) { $chocoArgs += @("--params", $app.params) }
+                & $choco @chocoArgs | Out-Null
+                $exitCode = $LASTEXITCODE
+            }
+            else
+            {
+                $r = Invoke-RelaxedITWinget -Arguments @("upgrade", "--id", $item.Id, "--exact", "--silent",
+                    "--accept-source-agreements", "--accept-package-agreements", "--disable-interactivity")
+                $exitCode = $r.ExitCode
+            }
+            $result = Get-RelaxedITUpgradeResult -Engine $item.Engine -ExitCode $exitCode
+            Write-RelaxedIT "[$($result.ToUpper())] ""$($item.Id)"" (exit $exitCode)"
+        }
+
+        if ($result -eq "reboot") { $rebootNeeded = $true }
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result $result -Process $processes -Now $now
+        $history.Add([pscustomobject]@{
+                Time = $now.ToString("o"); Engine = $item.Engine; Id = $item.Id; Name = $item.Name
+                From = $item.Current; To = $item.Available; Result = $result; ExitCode = $exitCode
+            })
+    }
+
+    # apps that are no longer outdated (updated elsewhere / uninstalled) leave the pending list
+    if (-not $OnlyRequested -and $enginesOk -eq $enginesTried)
+    {
+        $stillOutdated = @($outdated | ForEach-Object { "$($_.Engine)|$($_.Id)" })
+        foreach ($p in @($pending)) { if ($stillOutdated -notcontains "$($p.engine)|$($p.id)") { $pending.Remove($p) } }
+    }
+
+    # --- reboot
+    if ($rebootNeeded -or (Test-RelaxedITPendingReboot))
+    {
+        if (-not $state.rebootPendingSince) { $state.rebootPendingSince = $now.ToString("o") }
+    }
+    else
+    {
+        $state.rebootPendingSince = $null
+    }
+
+    # --- history + ping pong
+    $allHistory = Add-RelaxedIT3rdPartyHistory -Rows $history.ToArray() -Path (Join-Path $DataDir "history.csv")
+    $warnings = @()
+    foreach ($id in (Get-RelaxedIT3rdPartyPingPong -History $allHistory -Now $now))
+    {
+        $warnings += "pingpong: $id updated 3+ times in 3 days (two engines? add it to excludeWinget)"
+        Write-RelaxedIT "[WRN] ""$id"" was updated 3+ times in 3 days - two engines fighting? add it to excludeWinget"
+    }
+
+    # --- state + status (user notify task reads this)
+    $state.updated = $now.ToString("o")
+    $state.pending = @($pending)
+    $state.rebootLevel = Get-RelaxedITRebootEscalationLevel -Since $state.rebootPendingSince -Now $now
+    $state.warnings = $warnings
+    $state.lastRun = [pscustomobject]@{
+        time = $now.ToString("o"); onlyRequested = [bool]$OnlyRequested
+        outdated = $outdated.Count; ok = @($history | Where-Object { $_.Result -eq "ok" }).Count
+        busy = @($history | Where-Object { $_.Result -eq "busy" }).Count; failed = @($history | Where-Object { $_.Result -eq "failed" }).Count
+        engines = "$enginesOk/$enginesTried"
+    }
+    Write-RelaxedITJsonFile -InputObject $state -Path $statePath
+    @($pending) | Select-Object engine, id, name, current, available, busyCount, firstBusy, lastTry, lastResult, level |
+        Export-Csv -Path (Join-Path $DataDir "status.csv") -NoTypeInformation -Encoding UTF8
+
+    # --- inventory (full runs only)
+    if (-not $OnlyRequested)
+    {
+        try { $n = Export-RelaxedIT3rdPartyInventory -Dir $DataDir; Write-RelaxedIT "[INF] inventory: $n entries" } catch { Write-RelaxedIT "[WRN] inventory: $($_.Exception.Message)" }
+    }
+
+    # --- desktop: only remove shortcuts created during this run
+    foreach ($lnk in @(Get-ChildItem -Path $publicDesktop -Filter "*.lnk" -ErrorAction SilentlyContinue))
+    {
+        if ($linksBefore -notcontains $lnk.Name)
+        {
+            Remove-Item -Path $lnk.FullName -Force -ErrorAction SilentlyContinue
+            Write-RelaxedIT "[INF] removed new desktop shortcut ""$($lnk.Name)"""
+        }
+    }
+
+    Write-RelaxedIT ("[DONE] 3rd party: {0} outdated, {1} ok, {2} busy, {3} failed, pending {4}, reboot level {5}" -f `
+            $state.lastRun.outdated, $state.lastRun.ok, $state.lastRun.busy, $state.lastRun.failed, $pending.Count, $state.rebootLevel)
+
+    if ($enginesOk -eq 0)
+    {
+        throw "no package engine worked (choco/winget)"
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# user side: notify task (Windows PowerShell 5.1, runs as the logged on user)
+# ---------------------------------------------------------------------------------------------
+function Test-RelaxedITUserLocked
+{
+    # LogonUI runs while the workstation is locked
+    return [bool](Get-Process -Name LogonUI -ErrorAction SilentlyContinue)
+}
+
+function Invoke-RelaxedITSpeech
+{
+    param ([string]$Text)
+    try
+    {
+        Add-Type -AssemblyName System.Speech -ErrorAction Stop
+        $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+        $german = $synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like "de*" } | Select-Object -First 1
+        if ($german) { $synth.SelectVoice($german.VoiceInfo.Name) }
+        $synth.Speak($Text)
+        $synth.Dispose()
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[WRN] speech failed: $($_.Exception.Message)"
+    }
+}
+
+function Show-RelaxedITPopup
+{
+    param ([string]$Text, [string]$Title = "relaxedIT", [string]$Buttons = "YesNo")
+    Add-Type -AssemblyName System.Windows.Forms
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    try
+    {
+        return [System.Windows.Forms.MessageBox]::Show($owner, $Text, $Title, [System.Windows.Forms.MessageBoxButtons]::$Buttons, [System.Windows.Forms.MessageBoxIcon]::Information).ToString()
+    }
+    finally
+    {
+        $owner.Dispose()
+    }
+}
+
+function Invoke-RelaxedIT3rdPartyNotifyOnce
+{
+    <#
+    .SYNOPSIS
+        One notify pass for the current user. Separated from the loop so it can be tested with -WhatIf style mocks.
+    #>
+    param (
+        [string]$StatePath = (Join-Path $script:DataDir "state.json"),
+        [string]$RequestDir = (Join-Path $script:DataDir "request"),
+        [string]$UserStatePath = (Join-Path $env:LOCALAPPDATA "RelaxedIT\notify.json"),
+        [datetime]$Now = (Get-Date)
+    )
+
+    if (-not (Test-Path -Path $StatePath)) { return }
+    if (Test-RelaxedITUserLocked) { return }
+
+    $state = Get-RelaxedIT3rdPartyState -Path $StatePath
+    $user = [pscustomobject]@{ snooze = [pscustomobject]@{}; lastSpoken = $null }
+    if (Test-Path -Path $UserStatePath)
+    {
+        try { $user = Get-Content -Path $UserStatePath -Raw | ConvertFrom-Json } catch { }
+        if (-not $user.snooze) { $user | Add-Member -NotePropertyName snooze -NotePropertyValue ([pscustomobject]@{}) -Force }
+    }
+
+    $due = @($state.pending | Where-Object {
+            [int]$_.level -ge 1 -and -not ($user.snooze.($_.id) -and (ConvertTo-RelaxedITDate $user.snooze.($_.id)) -gt $Now)
+        })
+    $rebootDue = ([int]$state.rebootLevel -ge 1) -and -not ($user.snooze.reboot -and (ConvertTo-RelaxedITDate $user.snooze.reboot) -gt $Now)
+
+    if ($due.Count -eq 0 -and -not $rebootDue) { return }
+
+    $voice = (@($due | Where-Object { [int]$_.level -ge 2 }).Count -gt 0) -or ([int]$state.rebootLevel -ge 2 -and $rebootDue)
+    if ($voice -and (Test-RelaxedITVoiceAllowed -Now $Now -LastSpoken $user.lastSpoken))
+    {
+        if ($due.Count -gt 0)
+        {
+            $names = ($due | ForEach-Object { $_.name }) -join ", "
+            Invoke-RelaxedITSpeech -Text "Hinweis von relaxed I T. Bitte $names schließen, damit das Sicherheitsupdate installiert werden kann."
+        }
+        else
+        {
+            Invoke-RelaxedITSpeech -Text "Hinweis von relaxed I T. Bitte den Computer bei Gelegenheit neu starten."
+        }
+        $user.lastSpoken = $Now.ToString("o")
+    }
+
+    if ($due.Count -gt 0)
+    {
+        $list = ($due | ForEach-Object { " - " + $_.name }) -join "`n"
+        $text = "Für diese Programme liegt ein Sicherheitsupdate bereit:`n`n$list`n`n" +
+                "Bitte die Programme schließen (vorher speichern) und dann 'Ja' klicken.`n" +
+                "Das Update startet innerhalb der nächsten Stunde.`n`n'Nein' erinnert in 4 Stunden wieder."
+        $answer = Show-RelaxedITPopup -Text $text -Title "relaxedIT - Updates" -Buttons "YesNo"
+        foreach ($d in $due)
+        {
+            if ($answer -eq "Yes")
+            {
+                $file = Join-Path $RequestDir (("{0}_{1}.json" -f ($d.id -replace '[^\w\.\-]', '_'), [guid]::NewGuid().ToString("N")))
+                try
+                {
+                    [pscustomobject]@{ id = $d.id; user = $env:USERNAME; time = $Now.ToString("o") } | ConvertTo-Json | Set-Content -Path $file -Encoding UTF8
+                }
+                catch
+                {
+                    Write-RelaxedIT -logtext "[WRN] cannot write request ""$file"": $($_.Exception.Message)"
+                }
+                $until = $Now.AddHours(1)
+            }
+            else
+            {
+                $until = $Now.AddHours(4)
+            }
+            $user.snooze | Add-Member -NotePropertyName $d.id -NotePropertyValue $until.ToString("o") -Force
+        }
+    }
+
+    if ($rebootDue)
+    {
+        $since = ConvertTo-RelaxedITDate $state.rebootPendingSince
+        $days = if ($since) { [int]($Now - $since).TotalDays } else { 0 }
+        $null = Show-RelaxedITPopup -Text "Ein Neustart ist seit $days Tagen ausstehend, damit Updates fertig installiert werden.`n`nBitte bei Gelegenheit neu starten. Es wird NICHT automatisch neu gestartet." -Title "relaxedIT - Neustart" -Buttons "OK"
+        $user.snooze | Add-Member -NotePropertyName "reboot" -NotePropertyValue $Now.AddHours(8).ToString("o") -Force
+    }
+
+    Write-RelaxedITJsonFile -InputObject $user -Path $UserStatePath -Depth 4
+}
+
+function RelaxedIT.3rdParty.Notify
+{
+    <#
+    .SYNOPSIS
+        Resident user task (starts at logon): every -IntervalMinutes checks state.json and shows popup / voice.
+    #>
+    param (
+        [int]$IntervalMinutes = 30,
+        [switch]$Once
+    )
+    while ($true)
+    {
+        try { Invoke-RelaxedIT3rdPartyNotifyOnce } catch { Write-RelaxedIT -logtext "[ERR] notify: $($_.Exception.Message)" }
+        if ($Once) { break }
+        Start-Sleep -Seconds ($IntervalMinutes * 60)
+    }
+}
+
+function Register-RelaxedIT3rdPartyNotifyTask
+{
+    <#
+    .SYNOPSIS
+        User task for all members of "Users" at logon, Windows PowerShell 5.1, hidden, resident loop.
+    #>
+    $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $action = New-ScheduledTaskAction -Execute $powershell `
+        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"Import-Module RelaxedIT.3rdParty; RelaxedIT.3rdParty.Notify`""
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -RandomDelay (New-TimeSpan -Minutes 5)
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 10)
+    $principal = New-ScheduledTaskPrincipal -GroupId "S-1-5-32-545" -RunLevel Limited
+    try
+    {
+        Register-ScheduledTask -TaskName $script:NotifyTaskName -TaskPath $script:NotifyTaskPath -Description "RelaxedIT: update reminders for the logged on user" `
+            -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
+        Write-RelaxedIT -logtext "[INF] notify task registered."
+        return $true
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[ERR] notify task: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Test-RelaxedIT3rdPartyNotifyTask
+{
+    $t = Get-ScheduledTask -TaskName $script:NotifyTaskName -TaskPath $script:NotifyTaskPath -ErrorAction SilentlyContinue
+    return [bool]($t -and $t.State -ne "Disabled" -and ($t.Actions | Where-Object { $_.Arguments -match "RelaxedIT.3rdParty.Notify" }))
+}
+
+function Repair-RelaxedIT3rdParty
+{
+    <#
+    .SYNOPSIS
+        Self heal for the 3rd party part, called by Repair-RelaxedITInstallation: data folder ACL + notify task.
+    #>
+    Set-RelaxedIT3rdPartyDataAcl
+    if (-not (Test-RelaxedIT3rdPartyNotifyTask))
+    {
+        $null = Register-RelaxedIT3rdPartyNotifyTask
     }
 }
 

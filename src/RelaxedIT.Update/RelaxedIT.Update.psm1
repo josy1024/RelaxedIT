@@ -589,6 +589,12 @@ function Repair-RelaxedITInstallation
         Write-RelaxedIT -logtext "[REPAIR] scheduled task missing or changed -> register again" -ForegroundColor Yellow
         $null = Register-RelaxedITTask
     }
+    # 3rd party part: data folder ACL (request\ user writable) + user notify task
+    Import-Module RelaxedIT.3rdParty -ErrorAction SilentlyContinue
+    if (Get-Command Repair-RelaxedIT3rdParty -ErrorAction SilentlyContinue)
+    {
+        Repair-RelaxedIT3rdParty
+    }
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -677,6 +683,10 @@ function RelaxedIT.Resources.OneclickInstall
 
     $null = Invoke-RelaxedITStep "Bootstrap" { $null = Install-RelaxedITBootstrap -Force }
     $null = Invoke-RelaxedITStep "Scheduled task" { $null = Register-RelaxedITTask }
+    $null = Invoke-RelaxedITStep "3rd party: request folder + notify task" {
+        Import-Module RelaxedIT.3rdParty -ErrorAction Stop
+        Repair-RelaxedIT3rdParty
+    }
 
     $result = Test-RelaxedITInstallation
     if ($result)
@@ -737,6 +747,12 @@ function Test-RelaxedITInstallation
     Add-Check "bootstrap.ps1" ($bootVer -gt 0) "v$bootVer"
 
     Add-Check "scheduled task" (Test-RelaxedITTask) "$($script:RelaxedITTaskPath)$($script:RelaxedITTaskName)"
+
+    Import-Module RelaxedIT.3rdParty -ErrorAction SilentlyContinue
+    if (Get-Command Test-RelaxedIT3rdPartyNotifyTask -ErrorAction SilentlyContinue)
+    {
+        Add-Check "notify task (user popups)" (Test-RelaxedIT3rdPartyNotifyTask) "\RelaxedIT\RelaxedIT Notify"
+    }
 
     $usersCanWrite = $false
     try
@@ -845,6 +861,15 @@ function RelaxedIT.Update.Task
 
         if (-not (Compare-LastRun -LastrunTime $LastrunTime -maxHours $maxhours))
         {
+            # user clicked "Ja" in the popup: patch only those apps now, do not wait for the 8 h run
+            Invoke-RelaxedITStep "user requests" {
+                Import-Module RelaxedIT.3rdParty -ErrorAction SilentlyContinue
+                if ((Get-Command Test-RelaxedIT3rdPartyRequestPending -ErrorAction SilentlyContinue) -and (Test-RelaxedIT3rdPartyRequestPending))
+                {
+                    $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update -OnlyRequested" -TimeoutMinutes $PatchTimeoutMinutes `
+                        -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update -OnlyRequested"
+                }
+            }
             Invoke-RelaxedITStep "ping skip" { $null = RelaxedIT.AzLog.Run.Ping -action "Skip" }
             return
         }

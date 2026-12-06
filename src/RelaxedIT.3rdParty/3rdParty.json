@@ -1,36 +1,20 @@
 {
-    "programs": [
-        {
-            "id": "adobereader",
-            "params": ""
-        },
-        {
-            "id": "vlc",
-            "params": ""
-        },
-        {
-            "id": "7zip",
-            "params": ""
-        },
-        {
-            "id": "audacity",
-            "params": ""
-        },
-        {
-            "id": "audacity-lame",
-            "params": ""
-        },
-        {
-            "id": "audacity-ffmpeg",
-            "params": ""
-        },
-        {
-            "id": "libreoffice-fresh",
-            "params": ""
-        },
-        {
-            "id": "pdf24",
-            "params": "\"/Basic\""
-        }
-    ]
+    "_comment": "apps: map choco package <-> winget id (prefix, e.g. Mozilla.Firefox also matches Mozilla.Firefox.de) <-> process names. Used for: busy check (process), winget exclusion of choco-managed apps, choco install params. Everything installed gets patched, apps do NOT need to be listed here. Local overrides: C:\\ProgramData\\RelaxedIT\\3rdParty.json (same format, merged over this file).",
+    "apps": [
+        { "choco": "adobereader", "winget": "Adobe.Acrobat.Reader", "process": [ "AcroRd32", "Acrobat", "RdrCEF" ] },
+        { "choco": "vlc", "winget": "VideoLAN.VLC", "process": [ "vlc" ] },
+        { "choco": "7zip", "winget": "7zip.7zip", "process": [ "7zFM", "7zG" ] },
+        { "choco": "audacity", "winget": "Audacity.Audacity", "process": [ "audacity" ] },
+        { "choco": "audacity-lame", "process": [ "audacity" ] },
+        { "choco": "audacity-ffmpeg", "process": [ "audacity" ] },
+        { "choco": "libreoffice-fresh", "winget": "TheDocumentFoundation.LibreOffice", "process": [ "soffice", "soffice.bin" ] },
+        { "choco": "pdf24", "winget": "geeksoftwareGmbH.PDF24Creator", "process": [ "pdf24", "pdf24-Toolbox" ], "params": "\"/Basic\"" },
+        { "choco": "firefox", "winget": "Mozilla.Firefox", "process": [ "firefox" ] },
+        { "choco": "thunderbird", "winget": "Mozilla.Thunderbird", "process": [ "thunderbird" ] },
+        { "choco": "googlechrome", "winget": "Google.Chrome", "process": [ "chrome" ] },
+        { "choco": "notepadplusplus", "winget": "Notepad++.Notepad++", "process": [ "notepad++" ] },
+        { "choco": "zoom", "winget": "Zoom.Zoom", "process": [ "Zoom" ] },
+        { "choco": "keepassxc", "winget": "KeePassXCTeam.KeePassXC", "process": [ "KeePassXC" ] }
+    ],
+    "excludeWinget": []
 }

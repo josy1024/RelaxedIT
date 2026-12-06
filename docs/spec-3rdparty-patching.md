@@ -53,13 +53,13 @@ kann sich der Client selbst reparieren.
 
 ## Patching (PR 2)
 
-* Erst `choco upgrade all`, dann `winget upgrade --all`. Von choco verwaltete Apps sind für winget per `winget pin` ausgenommen.
+* Erst `choco upgrade all`, dann `winget upgrade --all`. Von choco verwaltete Apps überspringt der Agent bei winget (App-Map in `3rdParty.json`, Prefix-Match auf die winget-Id). Statt `winget pin` wird nichts am winget-Zustand verändert, das ist einfacher und hinterlässt keinen Zustand.
   Ping-Pong (dieselbe App zwei Läufe hintereinander) gibt eine Warnung.
 * App offen: Vorab-Check über eine Prozess-Map der gängigsten Apps (`3rdParty.json`), sonst zählt ein Fehlschlag als "busy".
-* Eskalation pro App: 1. und 2. Mal still überspringen, ab dem 3. Mal Popup (Jetzt / Später), ab Tag 3 zusätzlich Sprachausgabe.
+* Eskalation pro App: 1. und 2. Mal still überspringen, ab dem 3. Mal Popup (Ja / Nein), ab Tag 3 zusätzlich Sprachausgabe. "Ja" heißt: User schließt die Apps, der SYSTEM-Task patcht sie innerhalb der nächsten Stunde. "Nein" erinnert nach 4 h wieder.
   Sprachausgabe nur 8 bis 20 Uhr, nur wenn der User aktiv ist, max. 1x pro Tag, deutsch, System.Speech.
-* Nie eine App killen, nie automatisch neu starten. Ein ausstehender Neustart läuft nach 3 Tagen über dieselbe Eskalation.
-* UI: ein User-Task liest `state.json` (schreibt nur SYSTEM). Der User darf nur nach `request\` schreiben.
+* Nie eine App killen, nie automatisch neu starten. Ein ausstehender Neustart: 3 Tage still, dann Popup, ab Tag 5 auch Sprachausgabe.
+* UI: ein User-Task ("RelaxedIT Notify", Windows PowerShell 5.1, startet bei Anmeldung und bleibt resident, prüft alle 30 min) liest `state.json` (schreibt nur SYSTEM). Der User darf nur nach `request\` schreiben.
   SYSTEM nimmt daraus nur Paket-IDs an, die sowieso in seiner Warteliste stehen.
 * Lokal: Status und Software-Inventar als JSON und CSV, Update-Verlauf als CSV, 90 Tage. Der Azure-Ping bleibt wie er ist.
 * Desktop-Aufräumen: nur .lnk löschen, die während des Laufs neu dazugekommen sind.

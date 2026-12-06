@@ -1,0 +1,220 @@
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+
+BeforeAll {
+    $repo = Split-Path -Parent $PSScriptRoot
+    Import-Module (Join-Path $repo "RelaxedIT/RelaxedIT.psd1") -Force
+    Import-Module (Join-Path $repo "src/RelaxedIT.3rdParty/RelaxedIT.3rdParty.psd1") -Force
+    $script:tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("relaxedit-3p-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $script:tmp -Force | Out-Null
+    $env:relaxedlog = "nolog"
+}
+
+AfterAll {
+    Remove-Item -Path $script:tmp -Recurse -Force -ErrorAction SilentlyContinue
+    $env:relaxedlog = $null
+}
+
+Describe "ConvertFrom-RelaxedITWingetTable" {
+    It "parses an English 'winget upgrade' table incl. progress garbage" {
+        $lines = @(
+            "   - `r   \ `r",
+            "Name                      Id                       Version      Available    Source",
+            "-----------------------------------------------------------------------------------",
+            "Mozilla Firefox (x64 de)  Mozilla.Firefox.de       132.0        133.0.3      winget",
+            "Notepad++ (64-bit x64)    Notepad++.Notepad++      8.7          8.7.4        winget",
+            "2 upgrades available."
+        )
+        $rows = ConvertFrom-RelaxedITWingetTable -Lines $lines
+        $rows.Count | Should -Be 2
+        $rows[0].Id | Should -Be "Mozilla.Firefox.de"
+        $rows[0].Name | Should -Be "Mozilla Firefox (x64 de)"
+        $rows[0].Version | Should -Be "132.0"
+        $rows[0].Available | Should -Be "133.0.3"
+        $rows[1].Source | Should -Be "winget"
+    }
+
+    It "parses a German table (header language does not matter)" {
+        $lines = @(
+            "Name            ID                Version  Verfügbar  Quelle",
+            "-------------------------------------------------------------",
+            "VLC media player VideoLAN.VLC     3.0.20   3.0.21     winget"
+        )
+        # column starts come from the header, so a name that runs into the next column still splits at the header position
+        $rows = ConvertFrom-RelaxedITWingetTable -Lines $lines
+        $rows.Count | Should -Be 1
+        $rows[0].Available | Should -Be "3.0.21"
+    }
+
+    It "parses 'winget list' rows without source (non winget apps)" {
+        $lines = @(
+            "Name               Id                           Version    Available Source",
+            "---------------------------------------------------------------------------",
+            "7-Zip 24.08 (x64)  7zip.7zip                    24.08      24.09     winget",
+            "Steuer 2025        ARP\Machine\X64\Steuer2025   1.0"
+        )
+        $rows = ConvertFrom-RelaxedITWingetTable -Lines $lines
+        $rows.Count | Should -Be 2
+        $rows[1].Id | Should -Be "ARP\Machine\X64\Steuer2025"
+        $rows[1].Source | Should -Be ""
+    }
+
+    It "returns nothing for output without a table" {
+        @(ConvertFrom-RelaxedITWingetTable -Lines @("No installed package found matching input criteria.")).Count | Should -Be 0
+    }
+}
+
+Describe "ConvertFrom-RelaxedITChocoOutdated" {
+    It "reads name|current|available|pinned" {
+        $rows = @(ConvertFrom-RelaxedITChocoOutdated -Lines @("vlc|3.0.20|3.0.21|false", "7zip|23.1|24.8|true", "garbage"))
+        $rows.Count | Should -Be 2
+        $rows[0].Id | Should -Be "vlc"
+        $rows[0].Pinned | Should -BeFalse
+        $rows[1].Pinned | Should -BeTrue
+    }
+}
+
+Describe "Get-RelaxedITUpgradeResult" {
+    It "<Engine> exit <Code> -> <Expected>" -TestCases @(
+        @{ Engine = "winget"; Code = 0; Expected = "ok" }
+        @{ Engine = "winget"; Code = -1978334975; Expected = "busy" }
+        @{ Engine = "winget"; Code = -1978334973; Expected = "busy" }
+        @{ Engine = "winget"; Code = -1978334967; Expected = "reboot" }
+        @{ Engine = "winget"; Code = -1978335189; Expected = "nothing" }
+        @{ Engine = "winget"; Code = -1978335128; Expected = "pinned" }
+        @{ Engine = "winget"; Code = 1; Expected = "failed" }
+        @{ Engine = "choco"; Code = 0; Expected = "ok" }
+        @{ Engine = "choco"; Code = 3010; Expected = "reboot" }
+        @{ Engine = "choco"; Code = 1; Expected = "failed" }
+    ) {
+        Get-RelaxedITUpgradeResult -Engine $Engine -ExitCode $Code | Should -Be $Expected
+    }
+}
+
+Describe "Escalation" {
+    BeforeAll { $now = [datetime]"2026-12-06 12:00" }
+
+    It "tries 1-2 are silent, 3rd try popup, after 3 days voice" {
+        Get-RelaxedIT3rdPartyEscalationLevel -BusyCount 2 -FirstBusy $now.AddDays(-5) -Now $now | Should -Be 0
+        Get-RelaxedIT3rdPartyEscalationLevel -BusyCount 3 -FirstBusy $now.AddHours(-16) -Now $now | Should -Be 1
+        Get-RelaxedIT3rdPartyEscalationLevel -BusyCount 9 -FirstBusy $now.AddDays(-3) -Now $now | Should -Be 2
+    }
+
+    It "accepts ISO strings (state.json read by Windows PowerShell 5.1)" {
+        Get-RelaxedIT3rdPartyEscalationLevel -BusyCount 9 -FirstBusy $now.AddDays(-4).ToString("o") -Now $now | Should -Be 2
+    }
+
+    It "reboot: silent < 3 days, popup from day 3, voice from day 5" {
+        Get-RelaxedITRebootEscalationLevel -Since $null -Now $now | Should -Be 0
+        Get-RelaxedITRebootEscalationLevel -Since $now.AddDays(-2) -Now $now | Should -Be 0
+        Get-RelaxedITRebootEscalationLevel -Since $now.AddDays(-3) -Now $now | Should -Be 1
+        Get-RelaxedITRebootEscalationLevel -Since $now.AddDays(-5).ToString("o") -Now $now | Should -Be 2
+    }
+
+    It "voice only 08-20 h and once per day" {
+        Test-RelaxedITVoiceAllowed -Now ([datetime]"2026-12-06 07:59") | Should -BeFalse
+        Test-RelaxedITVoiceAllowed -Now ([datetime]"2026-12-06 20:00") | Should -BeFalse
+        Test-RelaxedITVoiceAllowed -Now ([datetime]"2026-12-06 10:00") | Should -BeTrue
+        Test-RelaxedITVoiceAllowed -Now ([datetime]"2026-12-06 10:00") -LastSpoken "2026-12-06T08:30:00" | Should -BeFalse
+        Test-RelaxedITVoiceAllowed -Now ([datetime]"2026-12-06 10:00") -LastSpoken "2026-12-05T18:00:00" | Should -BeTrue
+    }
+}
+
+Describe "Update-RelaxedIT3rdPartyPending" {
+    BeforeEach {
+        $pending = New-Object System.Collections.ArrayList
+        $item = [pscustomobject]@{ Engine = "winget"; Id = "Mozilla.Firefox.de"; Name = "Firefox"; Current = "132"; Available = "133" }
+        $t0 = [datetime]"2026-12-06 00:00"
+    }
+
+    It "counts busy runs and escalates on the 3rd" {
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "busy" -Now $t0
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "busy" -Now $t0.AddHours(8)
+        $pending[0].level | Should -Be 0
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "failed" -Now $t0.AddHours(16)
+        $pending.Count | Should -Be 1
+        $pending[0].busyCount | Should -Be 3
+        $pending[0].level | Should -Be 1
+    }
+
+    It "removes the app once it is updated" {
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "busy" -Now $t0
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "ok" -Now $t0.AddHours(8)
+        $pending.Count | Should -Be 0
+    }
+
+    It "does not track pinned apps" {
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "pinned" -Now $t0
+        $pending.Count | Should -Be 0
+    }
+}
+
+Describe "User requests" {
+    It "only accepts ids SYSTEM already has on its pending list" {
+        $pending = @([pscustomobject]@{ id = "vlc" }, [pscustomobject]@{ id = "Mozilla.Firefox.de" })
+        $ids = Select-RelaxedIT3rdPartyRequests -RequestedIds @("vlc", "evil; rm -rf", "vlc", "Mozilla.Firefox.de") -Pending $pending
+        $ids | Should -Be @("vlc", "Mozilla.Firefox.de")
+    }
+
+    It "reads and deletes request files, ignores broken and oversized ones" {
+        $dir = Join-Path $script:tmp "request"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        @{ id = "vlc" } | ConvertTo-Json | Set-Content -Path (Join-Path $dir "a.json")
+        "{ broken" | Set-Content -Path (Join-Path $dir "b.json")
+        ("x" * 5000) | Set-Content -Path (Join-Path $dir "c.json")
+        $ids = Read-RelaxedIT3rdPartyRequests -Dir $dir
+        $ids | Should -Be @("vlc")
+        @(Get-ChildItem -Path $dir).Count | Should -Be 0
+    }
+}
+
+Describe "Config" {
+    It "merges module default, local overrides and the legacy 'programs' format" {
+        $local = Join-Path $script:tmp "3rdParty.json"
+        @{
+            programs      = @(@{ id = "vlc"; params = "/Lang:de" })
+            apps          = @(@{ choco = "myapp"; winget = "Me.MyApp"; process = @("myapp") })
+            excludeWinget = @("Contoso.Tool")
+        } | ConvertTo-Json -Depth 4 | Set-Content -Path $local
+        $cfg = Get-RelaxedIT3rdPartyConfig -LocalPath $local
+        ($cfg.apps | Where-Object { $_.choco -eq "vlc" }).params | Should -Be "/Lang:de"
+        ($cfg.apps | Where-Object { $_.choco -eq "vlc" }).process | Should -Contain "vlc"
+        ($cfg.apps | Where-Object { $_.choco -eq "myapp" }).winget | Should -Be "Me.MyApp"
+        $cfg.excludeWinget | Should -Contain "Contoso.Tool"
+    }
+
+    It "matches localized winget ids by prefix (Mozilla.Firefox -> Mozilla.Firefox.de)" {
+        $cfg = Get-RelaxedIT3rdPartyConfig -LocalPath (Join-Path $script:tmp "none.json")
+        (Find-RelaxedIT3rdPartyApp -Apps $cfg.apps -Engine "winget" -Id "Mozilla.Firefox.de").choco | Should -Be "firefox"
+        (Find-RelaxedIT3rdPartyApp -Apps $cfg.apps -Engine "winget" -Id "Mozilla.FirefoxESR") | Should -BeNullOrEmpty
+        (Find-RelaxedIT3rdPartyApp -Apps $cfg.apps -Engine "choco" -Id "pdf24").params | Should -Be '"/Basic"'
+    }
+}
+
+Describe "History" {
+    It "keeps 90 days and finds ping-pong apps" {
+        $path = Join-Path $script:tmp "history.csv"
+        $now = Get-Date
+        $rows = @(
+            [pscustomobject]@{ Time = $now.AddDays(-100).ToString("o"); Engine = "choco"; Id = "old"; Name = "old"; From = "1"; To = "2"; Result = "ok"; ExitCode = 0 }
+            [pscustomobject]@{ Time = $now.AddHours(-30).ToString("o"); Engine = "choco"; Id = "vlc"; Name = "vlc"; From = "1"; To = "2"; Result = "ok"; ExitCode = 0 }
+            [pscustomobject]@{ Time = $now.AddHours(-20).ToString("o"); Engine = "choco"; Id = "vlc"; Name = "vlc"; From = "1"; To = "2"; Result = "ok"; ExitCode = 0 }
+            [pscustomobject]@{ Time = $now.AddHours(-1).ToString("o"); Engine = "choco"; Id = "vlc"; Name = "vlc"; From = "1"; To = "2"; Result = "ok"; ExitCode = 0 }
+        )
+        $kept = Add-RelaxedIT3rdPartyHistory -Rows $rows -Path $path
+        @($kept).Count | Should -Be 3
+        @(Import-Csv -Path $path).Count | Should -Be 3
+        Get-RelaxedIT3rdPartyPingPong -History $kept -Now $now | Should -Be @("vlc")
+    }
+}
+
+Describe "Module source" {
+    It "stays parseable for Windows PowerShell 5.1 (no ternary / ?? / backtick-e) and has a BOM for the umlauts" {
+        $path = Join-Path (Split-Path -Parent $PSScriptRoot) "src/RelaxedIT.3rdParty/RelaxedIT.3rdParty.psm1"
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should -BeTrue
+        $tokens = $null; $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+        @($tokens | Where-Object { $_.Kind -in @("QuestionQuestion", "QuestionMark", "QuestionDot", "QuestionLBracket", "QuestionQuestionEquals") }).Count | Should -Be 0
+    }
+}
