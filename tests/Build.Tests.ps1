@@ -32,3 +32,13 @@ Describe "build.ps1" {
         (Import-PowerShellDataFile -Path (Join-Path $script:repo "RelaxedIT/RelaxedIT.psd1")).ModuleVersion | Should -Be $before
     }
 }
+
+Describe "Repo scripts" {
+    It "<Name> parses without errors" -TestCases @(
+        Get-ChildItem -Path (Split-Path -Parent $PSScriptRoot) -Filter *.ps1 -File | ForEach-Object { @{ Name = $_.Name; Path = $_.FullName } }
+    ) {
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+    }
+}
