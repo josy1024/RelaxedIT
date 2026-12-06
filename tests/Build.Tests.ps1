@@ -11,7 +11,9 @@ AfterAll {
 
 Describe "build.ps1" {
     It "manifests in the repo export exactly the top level functions of each psm1" {
-        { & (Join-Path $script:repo "build.ps1") -CheckExports | Out-Null } | Should -Not -Throw
+        $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+        $output = & $pwsh -NoProfile -NonInteractive -File (Join-Path $script:repo "build.ps1") -CheckExports 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
     }
 
     It "builds all modules into an out folder with the given version, repo stays unchanged" {
