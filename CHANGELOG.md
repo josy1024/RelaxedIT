@@ -27,6 +27,16 @@ missing version numbers are for refactoring, tests and code optimisations.
 * FIX console colors in Windows PowerShell 5.1 (`e escape is pwsh 7 only)
 * Pester tests in ./tests
 
+### 3rd party patching engine
+
+* patches everything installed: choco (all outdated packages) first, then winget (`winget upgrade`), winget skips apps a choco package manages (app map in 3rdParty.json, winget id prefix match e.g. Mozilla.Firefox.de) + `excludeWinget`
+* open apps: busy check via process map, otherwise exit code (winget IN_USE codes) -> counter per app; 1-2 silent, from the 3rd popup, after 3 days popup + voice
+* NEW user task "RelaxedIT Notify" (Windows PowerShell 5.1, at logon, resident): popup "Ja" writes request\, SYSTEM patches those apps within the hour; voice only 08-20 h, unlocked, once a day; never kills apps, never reboots
+* pending reboot: silent 3 days, then popup, from day 5 voice
+* C:\ProgramData\RelaxedIT\3rdParty\: state.json + status.csv, inventory.json + inventory.csv, history.csv (90 days); ping-pong warning (same app updated 3x in 3 days)
+* module default 3rdParty.json is always the base, local C:\ProgramData\RelaxedIT\3rdParty.json only overrides (old "programs" format still read)
+* FIX empty uninstall list skipped the whole update; desktop cleanup only removes shortcuts created during the run
+
 ## [0.0.94] - 2026-09-24
 
 * 0.0.98 envvar handling
