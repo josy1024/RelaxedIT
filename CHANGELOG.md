@@ -10,6 +10,14 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Fixed
+
+- old module versions were never removed when they sat in the other PowerShell edition's folder
+  (`WindowsPowerShell\Modules` vs `PowerShell\Modules`) or had no PowerShellGet metadata. Cleanup now reads both
+  machine wide folders from disk and keeps the newest 2 versions.
+- bootstrap.ps1 (v2) also finds RelaxedIT.Update versions that the pwsh self update installed to `PowerShell\Modules`,
+  which Windows PowerShell 5.1 does not list.
+
 * get-help for all modules
 * RelaxedIT.GetConfigfromAz ? (Company/Unit/Team)
 

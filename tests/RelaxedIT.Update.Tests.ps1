@@ -152,3 +152,41 @@ Describe "install.ps1" {
         $installer | Should -Match 'if \(\$PSCommandPath\)\s*\{\s*exit \$exitCode'
     }
 }
+
+Describe "Remove-RelaxedITOldModuleVersion (both module roots, file system)" {
+    BeforeEach {
+        $script:winps = Join-Path $script:tmp ("winps-" + [guid]::NewGuid())
+        $script:core = Join-Path $script:tmp ("core-" + [guid]::NewGuid())
+        # layout seen on a real client: old 0.0.x leftovers from Windows PowerShell, newer ones from pwsh
+        foreach ($v in "0.0.5", "0.0.6", "0.0.12", "0.0.17", "0.0.26") { New-Item -ItemType Directory -Path (Join-Path $winps "RelaxedIT.Fake/$v") -Force | Out-Null }
+        foreach ($v in "0.1.0", "0.1.1") { New-Item -ItemType Directory -Path (Join-Path $core "RelaxedIT.Fake/$v") -Force | Out-Null }
+        New-Item -ItemType Directory -Path (Join-Path $winps "RelaxedIT.Fake/notaversion") -Force | Out-Null
+    }
+
+    It "lists versions from both roots, newest first, numeric sort" {
+        $v = @(Get-RelaxedITInstalledModuleVersion -Name "RelaxedIT.Fake" -Root $winps, $core)
+        $v.Count | Should -Be 7
+        $v[0].Version | Should -Be ([version]"0.1.1")
+        $v[-1].Version | Should -Be ([version]"0.0.5")
+    }
+
+    It "keeps the newest 2 across roots and removes the rest" {
+        $removed = Remove-RelaxedITOldModuleVersion -Name "RelaxedIT.Fake" -Keep 2 -Root $winps, $core
+        $removed | Should -Be 5
+        $left = @(Get-RelaxedITInstalledModuleVersion -Name "RelaxedIT.Fake" -Root $winps, $core | ForEach-Object { $_.Version.ToString() })
+        $left | Should -Be @("0.1.1", "0.1.0")
+        Test-Path (Join-Path $winps "RelaxedIT.Fake/notaversion") | Should -BeTrue
+    }
+
+    It "keeps a version present in both roots in both places" {
+        New-Item -ItemType Directory -Path (Join-Path $winps "RelaxedIT.Fake/0.1.1") -Force | Out-Null
+        $null = Remove-RelaxedITOldModuleVersion -Name "RelaxedIT.Fake" -Keep 2 -Root $winps, $core
+        Test-Path (Join-Path $winps "RelaxedIT.Fake/0.1.1") | Should -BeTrue
+        Test-Path (Join-Path $core "RelaxedIT.Fake/0.1.0") | Should -BeTrue
+        Test-Path (Join-Path $winps "RelaxedIT.Fake/0.0.26") | Should -BeFalse
+    }
+
+    It "does nothing when the module is missing" {
+        Remove-RelaxedITOldModuleVersion -Name "RelaxedIT.Missing" -Root $winps, $core | Should -Be 0
+    }
+}
