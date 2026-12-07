@@ -20,6 +20,8 @@ missing version numbers are for refactoring, tests and code optimisations.
 - every search is kept in `$global:RelaxedITContext`, `$env:RelaxedIT_Kontext` (last search as text) and
   `%LOCALAPPDATA%\RelaxedIT\context.jsonl` (last 50, also readable by a new process / harness).
   `Show-RelaxedContext` (alias `RelaxedIT.Explain`) shows it again, `-List`, `-Clear`.
+- `Find-RelaxedCommand search`: finds commands by name, synopsis, description and parameter names
+  (default `-Module RelaxedIT*`, also installed but not imported modules), ranked by where it matched; `-AsText`, stored in the context.
 
 ### Changed: task steps as data + run.json (2026-12-07)
 

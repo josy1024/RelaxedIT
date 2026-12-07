@@ -156,3 +156,55 @@ Describe "Context (session variable, env variable, file) and Show-RelaxedContext
         Show-RelaxedContext | Should -Match 'leer'
     }
 }
+
+Describe "Find-RelaxedCommand" {
+    BeforeAll {
+        Show-RelaxedContext -Clear | Out-Null
+        # a second fake RelaxedIT module that only mentions searching in its help, not in its name
+        $script:fakeMod = New-Module -Name "RelaxedIT.FakeSearchTest" -ScriptBlock {
+            function Get-RelaxedFakeThing
+            {
+                <#
+                .SYNOPSIS
+                    Lists fake things.
+                .DESCRIPTION
+                    Helps to search fake things in a list.
+                #>
+                param ([string]$Csv)
+            }
+            function Set-RelaxedFakeOther { param ([string]$Name) }
+        } | Import-Module -PassThru
+    }
+    AfterAll { Remove-Module -Name "RelaxedIT.FakeSearchTest" -ErrorAction SilentlyContinue }
+
+    It "'search' finds commands by name and by help text, name hits first" {
+        $r = @(Find-RelaxedCommand search -NoSave)
+        $names = @($r | ForEach-Object { $_.Name })
+        $names | Should -Contain "Search-RelaxedText"
+        $names | Should -Contain "Get-RelaxedFakeThing"
+        $names | Should -Not -Contain "Set-RelaxedFakeOther"
+        [array]::IndexOf($names, "Search-RelaxedText") | Should -BeLessThan ([array]::IndexOf($names, "Get-RelaxedFakeThing"))
+        ($r | Where-Object Name -eq "Get-RelaxedFakeThing").MatchedIn | Should -Contain "Description"
+    }
+
+    It "finds parameter names and aliases" {
+        @(Find-RelaxedCommand csv -NoSave | ForEach-Object { $_.Name }) | Should -Contain "Get-RelaxedFakeThing"
+        $alias = @(Find-RelaxedCommand explain -NoSave | Where-Object Name -eq "RelaxedIT.Explain")
+        $alias.Count | Should -Be 1
+        $alias[0].AliasOf | Should -Be "Show-RelaxedContext"
+    }
+
+    It "without pattern lists every RelaxedIT command" {
+        $names = @(Find-RelaxedCommand -First 500 -NoSave | ForEach-Object { $_.Name })
+        $names | Should -Contain "Set-RelaxedFakeOther"
+        $names | Should -Contain "Find-RelaxedCommand"
+    }
+
+    It "-AsText gives a compact list and the result goes into the context" {
+        $text = Find-RelaxedCommand search -AsText
+        $text | Should -Match '# Find-RelaxedCommand "search"'
+        $text | Should -Match '\* Search-RelaxedText \[RelaxedIT.Search\]: Searches'
+        $env:RelaxedIT_Kontext | Should -Be $text
+        ((RelaxedIT.Explain) -join "`n") | Should -Match 'Search-RelaxedText'
+    }
+}
