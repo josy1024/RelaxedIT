@@ -1,0 +1,26 @@
+﻿# RelaxedIT.Search
+
+Lokale, geskriptete Suche ohne KI. Liefert nur die relevanten Treffer, damit ein LLM- oder Harness-Kontext klein bleibt.
+Extra-Modul: läuft unter PS 5.1 und pwsh 7, kommt über die Gallery, nicht auf Kunden-PCs und nicht ins Self-Update.
+
+```powershell
+Install-Module RelaxedIT.Search -Scope CurrentUser
+
+# Start-Punkte einmal setzen (dauerhaft für deinen User)
+[Environment]::SetEnvironmentVariable("RelaxedIT_Brain", "C:\Users\me\OneDrive\ClaudeAI\brain.md", "User")
+[Environment]::SetEnvironmentVariable("RelaxedIT_Brain_firma", "D:\SharePoint\IT\brain.md", "User")
+
+Search-RelaxedText prusa -AsText                    # brain.md + alles, was verlinkt ist (Tiefe 2)
+Search-RelaxedText vpn -Brain firma -DeepIndex      # ganzer Ordner der Firma
+Search-RelaxedText "core one", "petg" -Context 5    # mehrere Begriffe (oder), 5 Zeilen Kontext
+RelaxedIT.Explain                                   # letzte Suche nochmal zeigen
+```
+
+* Datei als Start: folgt `[text](x.md)` und `[[x]]` bis `-Depth` (Default 2). Web-Links werden ignoriert.
+* Ordner als Start oder `-DeepIndex`: alle Dateien darunter (`-Include`, Default `*.md`), meiste Treffer zuerst.
+* Ohne Schalter kommen Objekte (Datei, Zeile, Text, Before, After), mit `-AsText` ein kompakter Block, gekappt bei `-MaxChars`.
+* Jede Suche landet in `$global:RelaxedITContext`, `$env:RelaxedIT_Kontext` (letzte Suche als Text, nur diese Session)
+  und in `%LOCALAPPDATA%\RelaxedIT\context.jsonl` (letzte 50 Suchen, auch für neue Prozesse). `-NoSave` lässt das weg.
+* Nur lesen, kein Index, keine Datenbank.
+
+Geplant: Search-RelaxedCsv, Search-RelaxedJson, Find-RelaxedCommand.
