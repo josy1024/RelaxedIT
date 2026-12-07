@@ -304,6 +304,16 @@ function Get-RelaxedITTailText
     return (($clean | Select-Object -Last $Count) -join " | ")
 }
 
+function Test-RelaxedITWingetTruncated
+{
+    <#
+    .SYNOPSIS
+        $true when winget cut a table value to fit the console (ends with the ellipsis character U+2026).
+    #>
+    param ([string]$Text)
+    return ("$Text".IndexOf([char]0x2026) -ge 0)
+}
+
 function Test-RelaxedITWingetListExitCode
 {
     <#
@@ -326,6 +336,12 @@ function Get-RelaxedITWingetOutdated
     $result = foreach ($row in $rows)
     {
         if (-not $row.Available) { continue }
+        if (Test-RelaxedITWingetTruncated -Text $row.Id)
+        {
+            # winget shortens long columns to the console width: "winget upgrade --id <cut id>" can only fail
+            Write-RelaxedIT "[WRN] winget id cut off by winget (""$($row.Id)"", $($row.Name)) - skipped. Add the app with its full id to 3rdParty.json or excludeWinget."
+            continue
+        }
         [pscustomobject]@{ Engine = "winget"; Id = $row.Id; Name = $row.Name; Current = $row.Version; Available = $row.Available; Pinned = $false }
     }
     return @($result)
@@ -615,7 +631,13 @@ function Export-RelaxedIT3rdPartyInventory
     }
 
     # complete = $false: winget part missing, the list only shows choco packages
-    $inventory = [pscustomobject]@{ computer = $env:COMPUTERNAME; updated = (Get-Date).ToString("o"); complete = $wingetOk; count = $items.Count; software = $items.ToArray() }
+    # scope: the SYSTEM task only sees machine wide installs. Per user installs (AppData: e.g. Zoom, Spotify, user Chrome)
+    # are neither listed nor patched - said here so nobody reads the inventory as "everything".
+    $inventory = [pscustomobject]@{
+        computer = $env:COMPUTERNAME; updated = (Get-Date).ToString("o"); complete = $wingetOk
+        scope = "machine wide installs as seen by $([Environment]::UserName); per user installs (AppData) are not included"
+        count = $items.Count; software = $items.ToArray()
+    }
     Write-RelaxedITJsonFile -InputObject $inventory -Path (Join-Path $Dir "inventory.json") -Depth 4
     $items | Export-Csv -Path (Join-Path $Dir "inventory.csv") -NoTypeInformation -Encoding UTF8
     return $items.Count
@@ -1199,7 +1221,9 @@ function RelaxedIT.3rdParty.chocolist {
     )
 
     # Get the list of outdated programs once
-    $outdatedPrograms = & "C:\ProgramData\chocolatey\choco.exe" outdated --limit-output
+    $choco = Get-RelaxedIT3rdPartyChocoPath
+    if (-not $choco) { return $null }
+    $outdatedPrograms = & $choco outdated --limit-output 2>$null
     $outdatedData = $outdatedPrograms | ConvertFrom-Csv -Delimiter '|' -Header packagename,currentversion,availableversion,pinned
 
     if ($returnformat -eq "json")

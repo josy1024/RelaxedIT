@@ -1,4 +1,4 @@
-# BootstrapVersion: 3
+# BootstrapVersion: 4
 <#
 .SYNOPSIS
     RelaxedIT bootstrap - the scheduled task runs THIS file, never a module directly.
@@ -10,7 +10,7 @@
 
       1. pwsh 7 missing          -> install via choco, fallback winget
       2. newest RelaxedIT.Update -> test import in a separate pwsh process
-         broken                  -> fall back to the next older installed version (N-1)
+         broken                  -> fall back to the next older installed version (N-1), also for the RelaxedIT core module
       3. no version works        -> reinstall RelaxedIT + RelaxedIT.Update from the PowerShell Gallery
       4. hand over               -> pwsh: Import-Module RelaxedIT.Update -RequiredVersion X; RelaxedIT.Update.Task
 
@@ -20,12 +20,14 @@
 .NOTES
     Exit codes (= "Last Run Result" in the Task Scheduler):
       0 = ok, 1 = task finished with errors (failed apps / broken step), 2 = no working module or patching failed,
-      3 = no pwsh, 4 = task crashed (exception)
+      3 = no pwsh, 4 = task crashed (exception), -1 = task did not finish within -TaskTimeoutMinutes (killed)
 #>
 [CmdletBinding()]
 param (
     [string]$Root = (Join-Path $env:ProgramData "RelaxedIT"),
-    [int]$ImportTimeoutSeconds = 300
+    [int]$ImportTimeoutSeconds = 300,
+    # below the scheduled task limit (4 h), so the bootstrap can still log and kill the whole process tree itself
+    [int]$TaskTimeoutMinutes = 225
 )
 
 $ErrorActionPreference = "Continue"
@@ -84,7 +86,9 @@ function Invoke-Pwsh
     {
         if (-not $p.WaitForExit($TimeoutSeconds * 1000))
         {
-            try { $p.Kill() } catch { }
+            # whole tree: pwsh started choco/winget/installers, Kill() alone would leave them running (and the mutex held)
+            & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
+            try { if (-not $p.HasExited) { $p.Kill() } } catch { }
             return -1
         }
     }
@@ -95,21 +99,22 @@ function Invoke-Pwsh
     return $p.ExitCode
 }
 
-function Get-UpdateModuleVersions
+function Get-ModuleVersions
 {
-    # every installed RelaxedIT.Update version, newest first
+    # every installed version of a module, newest first
     # PS 5.1 does not see pwsh 7's module folder (Program Files\PowerShell\Modules), where the self update installs.
     # So read both machine wide folders from disk as well.
+    param ([string]$Name)
     $versions = @()
-    $versions += @(Get-Module -ListAvailable -Name "RelaxedIT.Update" -ErrorAction SilentlyContinue | ForEach-Object { $_.Version })
+    $versions += @(Get-Module -ListAvailable -Name $Name -ErrorAction SilentlyContinue | ForEach-Object { $_.Version })
     foreach ($r in @((Join-Path $env:ProgramFiles "WindowsPowerShell\Modules"), (Join-Path $env:ProgramFiles "PowerShell\Modules")))
     {
-        $base = Join-Path $r "RelaxedIT.Update"
+        $base = Join-Path $r $Name
         if (-not (Test-Path -Path $base)) { continue }
         foreach ($dir in @(Get-ChildItem -Path $base -Directory -ErrorAction SilentlyContinue))
         {
             $v = $null
-            if ([version]::TryParse($dir.Name, [ref]$v) -and (Test-Path -Path (Join-Path $dir.FullName "RelaxedIT.Update.psd1")))
+            if ([version]::TryParse($dir.Name, [ref]$v) -and (Test-Path -Path (Join-Path $dir.FullName "$Name.psd1")))
             {
                 $versions += $v
             }
@@ -120,18 +125,55 @@ function Get-UpdateModuleVersions
 
 function Find-WorkingVersion
 {
+    # newest working pair of RelaxedIT.Update + RelaxedIT (core). A broken core release falls back to core N-1/N-2,
+    # a broken RelaxedIT.Update release to the older RelaxedIT.Update.
     param ([string]$Pwsh)
-    foreach ($v in (Get-UpdateModuleVersions))
+    $coreVersions = @(Get-ModuleVersions -Name "RelaxedIT" | Select-Object -First 3)
+    if ($coreVersions.Count -eq 0) { $coreVersions = @("") }
+    foreach ($v in (Get-ModuleVersions -Name "RelaxedIT.Update"))
     {
-        $test = "try { Import-Module RelaxedIT -ErrorAction Stop; Import-Module RelaxedIT.Update -RequiredVersion '$v' -Force -ErrorAction Stop; " +
-                "if (-not (Get-Command RelaxedIT.Update.Task -ErrorAction Stop)) { exit 1 }; exit 0 } catch { exit 1 }"
-        $rc = Invoke-Pwsh -Pwsh $Pwsh -Command $test -TimeoutSeconds $ImportTimeoutSeconds
-        if ($rc -eq 0)
+        foreach ($c in $coreVersions)
         {
-            return $v
+            $importCore = if ($c) { "Import-Module RelaxedIT -RequiredVersion '$c' -Force -ErrorAction Stop; " } else { "Import-Module RelaxedIT -ErrorAction Stop; " }
+            $test = "try { $importCore Import-Module RelaxedIT.Update -RequiredVersion '$v' -Force -ErrorAction Stop; " +
+                    "if (-not (Get-Command RelaxedIT.Update.Task -ErrorAction Stop)) { exit 1 }; if (-not (Get-Command Write-RelaxedIT -ErrorAction Stop)) { exit 1 }; exit 0 } catch { exit 1 }"
+            $rc = Invoke-Pwsh -Pwsh $Pwsh -Command $test -TimeoutSeconds $ImportTimeoutSeconds
+            if ($rc -eq 0)
+            {
+                return [pscustomobject]@{ Update = $v; Core = $c }
+            }
+            Write-BootstrapLog "[WRN] RelaxedIT.Update $v + RelaxedIT $c does not import (rc $rc) -> trying older version"
         }
-        Write-BootstrapLog "[WRN] RelaxedIT.Update $v does not import (rc $rc) -> trying older version"
     }
+    return $null
+}
+
+function Select-RingVersion
+{
+    # same rule as the module (Select-RelaxedITModuleVersion): ring 1 only takes releases older than ringDelayHours
+    param ([string]$Name)
+    $ring = 1; $delay = 48
+    $cfgPath = Join-Path $Root "relaxedit.json"
+    if (Test-Path -Path $cfgPath)
+    {
+        try
+        {
+            $cfg = Get-Content -Path $cfgPath -Raw | ConvertFrom-Json
+            if ($null -ne $cfg.ring) { $ring = [int]$cfg.ring }
+            if ($null -ne $cfg.ringDelayHours) { $delay = [int]$cfg.ringDelayHours }
+        }
+        catch { }
+    }
+    $minAge = if ($ring -le 0) { 0 } else { $delay }
+    $best = $null
+    foreach ($c in @(Find-Module -Name $Name -AllVersions -Repository PSGallery -ErrorAction Stop))
+    {
+        $v = $null
+        if (-not [version]::TryParse([string]$c.Version, [ref]$v)) { continue }
+        if ($minAge -gt 0 -and (-not $c.PublishedDate -or ((Get-Date) - [datetime]$c.PublishedDate).TotalHours -lt $minAge)) { continue }
+        if ($null -eq $best -or $v -gt $best) { $best = $v }
+    }
+    if ($best) { return $best.ToString() }
     return $null
 }
 
@@ -146,8 +188,21 @@ function Repair-Modules
         {
             Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope AllUsers | Out-Null
         }
-        Install-Module -Name RelaxedIT -Scope AllUsers -Force -AllowClobber -ErrorAction Stop
-        Install-Module -Name RelaxedIT.Update -Scope AllUsers -Force -AllowClobber -ErrorAction Stop
+        foreach ($name in @("RelaxedIT", "RelaxedIT.Update"))
+        {
+            # respect the ring delay here too, a reinstall must not pull a release that ring 1 should not get yet
+            $v = Select-RingVersion -Name $name
+            if ($v)
+            {
+                Write-BootstrapLog "[REPAIR] install $name $v"
+                Install-Module -Name $name -RequiredVersion $v -Scope AllUsers -Force -AllowClobber -ErrorAction Stop
+            }
+            else
+            {
+                Write-BootstrapLog "[REPAIR] no $name release old enough for the ring, installing newest"
+                Install-Module -Name $name -Scope AllUsers -Force -AllowClobber -ErrorAction Stop
+            }
+        }
         return $true
     }
     catch
@@ -188,12 +243,13 @@ if (-not $version)
     exit 2
 }
 
-Write-BootstrapLog "[RUN] RelaxedIT.Update $version -> RelaxedIT.Update.Task"
+Write-BootstrapLog "[RUN] RelaxedIT.Update $($version.Update) + RelaxedIT $($version.Core) -> RelaxedIT.Update.Task"
 # RelaxedIT.Update.Task returns 0/1/2 (newer versions); older versions return nothing -> 0
-$run = "Import-Module RelaxedIT.Update -RequiredVersion '$version' -Force -ErrorAction Stop; " +
+$importCore = if ($version.Core) { "Import-Module RelaxedIT -RequiredVersion '$($version.Core)' -Force -ErrorAction Stop; " } else { "" }
+$run = $importCore + "Import-Module RelaxedIT.Update -RequiredVersion '$($version.Update)' -Force -ErrorAction Stop; " +
        "`$r = @(RelaxedIT.Update.Task) | Where-Object { `$_ -is [int] } | Select-Object -Last 1; if (`$null -eq `$r) { `$r = 0 }"
-$rc = Invoke-Pwsh -Pwsh $pwsh -Command ("try { $run; exit `$r } catch { Write-Error `$_; exit 4 }")
-$meaning = switch ($rc) { 0 { "ok" } 1 { "finished with errors" } 2 { "patching failed" } 4 { "task crashed" } default { "unexpected" } }
+$rc = Invoke-Pwsh -Pwsh $pwsh -Command ("try { $run; exit `$r } catch { Write-Error `$_; exit 4 }") -TimeoutSeconds ($TaskTimeoutMinutes * 60)
+$meaning = switch ($rc) { 0 { "ok" } 1 { "finished with errors" } 2 { "patching failed" } 4 { "task crashed" } -1 { "timeout after $TaskTimeoutMinutes min, process tree killed" } default { "unexpected" } }
 Write-BootstrapLog "[DONE] RelaxedIT.Update.Task rc $rc ($meaning)"
 
 # bootstrap logs are monthly files, keep ~1 year

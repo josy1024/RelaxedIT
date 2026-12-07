@@ -229,3 +229,28 @@ Describe "Get-RelaxedIT3rdPartyLastRun" {
         Get-RelaxedIT3rdPartyLastRun -Path $p | Should -BeNullOrEmpty
     }
 }
+
+Describe "bad module versions (no install + rollback loop)" {
+    It "remembers versions per module and skips them" {
+        $p = Join-Path $script:tmp ("bad-" + [guid]::NewGuid() + ".json")
+        Get-RelaxedITBadModuleVersion -Name "RelaxedIT" -Path $p | Should -BeNullOrEmpty
+        Add-RelaxedITBadModuleVersion -Name "RelaxedIT" -Version "0.1.5" -Path $p
+        Add-RelaxedITBadModuleVersion -Name "RelaxedIT" -Version "0.1.5" -Path $p
+        Add-RelaxedITBadModuleVersion -Name "RelaxedIT.Update" -Version "0.1.6" -Path $p
+        @(Get-RelaxedITBadModuleVersion -Name "RelaxedIT" -Path $p) | Should -Be @("0.1.5")
+        @(Get-RelaxedITBadModuleVersion -Name "RelaxedIT.Update" -Path $p) | Should -Be @("0.1.6")
+    }
+}
+
+Describe "SYSTEM task command (bootstrap with self heal)" {
+    It "parses, is ASCII and restores a missing bootstrap.ps1 from the module" {
+        $cmd = Get-RelaxedITTaskCommand
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseInput($cmd, [ref]$null, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+        $cmd | Should -Match "bootstrap\.ps1"
+        $cmd | Should -Match "Copy-Item"
+        @([Text.Encoding]::UTF8.GetBytes($cmd) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+    }
+}
+

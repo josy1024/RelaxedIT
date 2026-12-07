@@ -93,8 +93,21 @@ function Get-RelaxedITConfig
         [String]$match = ""
     )
 
-    # Read the JSON file
-    $jsonobj = Get-Content -Path $config | ConvertFrom-Json
+    if (-not (Test-Path -Path $config))
+    {
+        Write-RelaxedIT -logtext "[WRN] Get-RelaxedITConfig: config file ""$config"" not found"
+        return
+    }
+    # -Raw + UTF8: Windows PowerShell 5.1 would read a file without BOM as ANSI (umlauts broken)
+    try
+    {
+        $jsonobj = Get-Content -Path $config -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[ERR] Get-RelaxedITConfig: ""$config"" unreadable: $($_.Exception.Message)"
+        return
+    }
 
     # Find the object with the matching "anbieternr"
     if ($match -ne "")
@@ -312,7 +325,7 @@ Function Get-LogDateString
 	.DESCRIPTION
 		gibt #z_templates standard schoen formatiertes datum innerhalb der logfiles zurück
 	#>
-    return ([datetime]::UtcNow).toString("yyyy-MM-dd  HH:mm:ss U\tc")
+    return $date.ToUniversalTime().ToString("yyyy-MM-dd  HH:mm:ss U\tc")
 }
 
 
@@ -329,7 +342,7 @@ Function Get-LogDateFileString
 	.DESCRIPTION
 		gibt #z_templates standard schoen formatiertes datum innerhalb der logfiles zurück
 	#>
-    return ([datetime]::UtcNow).toString("yyyy-MM-dd___HHmm_ss_U\tc")
+    return $date.ToUniversalTime().ToString("yyyy-MM-dd___HHmm_ss_U\tc")
 }
 
 function Get-EnvVar

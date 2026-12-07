@@ -71,7 +71,7 @@ function Test-AndCreatePath
     {
         # Create the path
         Write-RelaxedIT -logtext "Path '$Path' does not exist. Creating it now..." -ForegroundColor Yellow
-        New-Item -ItemType Directory -Path $Path | Out-Null
+        New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop | Out-Null
         Write-RelaxedIT -logtext "Path '$Path' has been created." -ForegroundColor Cyan
     }
 }
@@ -340,7 +340,7 @@ function New-AustriaFirewallRules
 {
     <#
 .SYNOPSIS
-Creates Windows Firewall rules to allow the Minecraft Bedrock Server.
+Creates Windows Firewall rules for a game server: public profile only from Austrian IP ranges, private/domain only from RFC1918.
 
 .PARAMETER Name
 The base name for the firewall rules (e.g., "Minecraft").
@@ -349,9 +349,9 @@ The base name for the firewall rules (e.g., "Minecraft").
 The full path to the server executable file.
 
 .EXAMPLE
-    New-MinecraftFirewallRules -Name "BedrockServer" -MinecraftExePath "D:\Servers\bedrock_server.etxe" -Ports 25565
-    New-MinecraftFirewallRules -Name "Minecraft" -MinecraftExePath "C:\MineCraft\bedrock-server-latest\bedrock_server.exe" -Ports @(19132, 19133)
-    New-MinecraftFirewallRules -Name "MinecraftJAVA" -MinecraftExePath "C:\MineCraft\java-server\bedrock_server.exe" -Ports @(25565, 25575, 19132, 19133)
+    New-AustriaFirewallRules -Name "BedrockServer" -MinecraftExePath "D:\Servers\bedrock_server.exe" -Ports 25565 -ipfile "D:\Servers\at.csv"
+    New-AustriaFirewallRules -Name "Minecraft" -MinecraftExePath "C:\MineCraft\bedrock-server-latest\bedrock_server.exe" -Ports @(19132, 19133)
+    New-AustriaFirewallRules -Name "MinecraftJAVA" -MinecraftExePath "C:\MineCraft\java-server\bedrock_server.exe" -Ports @(25565, 25575, 19132, 19133)
 #>
     param(
         [Parameter(Mandatory = $true)]
@@ -369,8 +369,8 @@ The full path to the server executable file.
 
 
     $AustriaIPs = @()
-    # Path to at.csv is assumed to be relative to where the script is run
-    $CsvPath = Join-Path (Split-Path $MyInvocation.MyCommand.Path) $ipfile
+    # absolute path, or relative to the current folder ($MyInvocation.MyCommand.Path is empty inside a function)
+    $CsvPath = if ([System.IO.Path]::IsPathRooted($ipfile)) { $ipfile } else { Join-Path (Get-Location).Path $ipfile }
 
     if (-not (Test-Path $CsvPath))
     {
@@ -492,7 +492,7 @@ function Out-NetworkTestPretty
             $Status = "OK"
             $Latency = "$($FirstReply.Latency)ms"
             # Use the resolved IP if available, otherwise the target name
-            $Address = $FirstReply.Address.IPAddressToString -or $Target
+            $Address = if ($FirstReply.Address) { [string]$FirstReply.Address } else { $Target }
         }
         else
         {
@@ -609,12 +609,13 @@ function Wait-RelaxedProcesses
             break
         }
     }
-    Reset-FitProcesses
     if (!$finished)
     {
+        # read the pids BEFORE the reset, otherwise the warning never says which processes are still running
         $pids = $env:rit_processes -split ',' | Where-Object { $_ -match '^\d+$' }
-        Write-RelaxedIT "[WRN]Wait-RelaxedProcesses:-notfinishedintime-$env:computername-max$loop-pids-$pids-$text"
-        Write-RelaxedIT -logtext "$i." -noWriteDate -NoNewline -ForegroundColor cyan
+        Write-RelaxedIT "[WRN] Wait-RelaxedProcesses: not finished in time on $env:computername (max $loop x 10 s), pids: $($pids -join ', ') $text"
     }
+    Reset-RelaxedProcesses
+    return $finished
 
 }

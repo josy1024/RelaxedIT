@@ -18,6 +18,23 @@ missing version numbers are for refactoring, tests and code optimisations.
 - bootstrap.ps1 (v2) also finds RelaxedIT.Update versions that the pwsh self update installed to `PowerShell\Modules`,
   which Windows PowerShell 5.1 does not list.
 
+### Robustness review, part 2 (2026-12-07)
+
+- SYSTEM task restores a deleted `bootstrap.ps1` from the newest RelaxedIT.Update module before running it; task
+  definition carries a tag (`[task-v2]`), self heal re-registers older definitions. Task limit 4 h.
+- bootstrap v4: whole run has a timeout (225 min) and kills the process tree (choco/winget/installers) on timeout;
+  falls back to RelaxedIT core N-1/N-2 too; a gallery reinstall respects the ring delay.
+- a module version that fails the import test is remembered in `badversions.json` and never installed again
+  (no more install + rollback every hour).
+- winget ids cut off by winget ("...") are skipped with a warning; `inventory.json` says that per user installs are
+  not included (`scope`).
+- `RequiredModules = RelaxedIT` for 3rdParty, Update, AzLog, Tools; Tools + EnergySaver declare PowerShell 7.
+- small fixes: Get-LogDateString/-FileString use `-date`; Get-RelaxedITConfig reads UTF-8 with -Raw and handles
+  missing/broken files; OneclickInstall checks the pwsh child exit codes; smoke test covers EnergySaver;
+  Test-RelaxedITCompareLastRun uses a temp folder; Tools: Wait-RelaxedProcesses (Reset-FitProcesses), 
+  Out-NetworkTestPretty address, New-AustriaFirewallRules csv path; EnergySaver loop survives errors;
+  chocolist uses the real choco path.
+
 ### Robustness + transparency review (2026-12-07)
 
 - notify task (popups) works in Windows PowerShell 5.1 again: it imports the newest RelaxedIT + RelaxedIT.3rdParty by

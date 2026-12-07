@@ -33,7 +33,8 @@ Copyright = '(c) Josef Lahmer. All rights reserved.'
 Description = 'relaxed IT EnergySaver'
 
 # Minimum version of the PowerShell engine required by this module
-# PowerShellVersion = ''
+# uses PowerShell 7 features (?:, utf8BOM, Test-Connection -TimeoutSeconds, Process.CommandLine)
+PowerShellVersion = '7.0'
 
 # Name of the PowerShell host required by this module
 # PowerShellHostName = ''

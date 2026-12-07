@@ -40,9 +40,10 @@
 
     while ($true)
     {
+      try
+      {
         # Check if EnergySaverBlockingapps are running?
         $anyrunning = Get-Process -Name $processnames -ErrorAction SilentlyContinue
-
 
         if ($anyrunning)
         {
@@ -63,25 +64,21 @@
             }
 
         }
-        elseif ($null -eq $anyrunning)
+        else
         {
             # Change the terminal title
             $host.ui.RawUI.WindowTitle = "EnergyTimeout 10 Min"
             # Enable sleep mode after 10 minutes
             powercfg -change -standby-timeout-ac 10
             powercfg -change -monitor-timeout-ac 10
-            Write-RelaxedIT -logtext "No ""$config"" is running. Sleep mode enabled after 10 minutes."
-
-
+            Write-RelaxedIT -logtext "No app from ""$config"" is running. Sleep mode enabled after 10 minutes."
         }
-        else
-        {
-            $host.ui.RawUI.WindowTitle = "EnergyTimeout 20 Min"
-            # Enable sleep mode after 20 minutes
-            powercfg -change -standby-timeout-ac 20
-            powercfg -change -monitor-timeout-ac 20
-            Write-RelaxedIT -logtext "Neither ""$config"" is running. Sleep mode enabled after 20 minutes."
-        }
+      }
+      catch
+      {
+        # one bad round (powercfg, process query) must not end the resident loop
+        Write-RelaxedIT -logtext "[ERR] EnergySaver: $($_.Exception.Message)"
+      }
 
         # Wait for the interval before checking again
         Start-Sleep -Seconds $interval

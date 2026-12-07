@@ -33,7 +33,8 @@ Copyright = '(c) Josef Lahmer. All rights reserved.'
 Description = 'relaxed IT Tools'
 
 # Minimum version of the PowerShell engine required by this module
-# PowerShellVersion = ''
+# uses PowerShell 7 features (?:, utf8BOM, Test-Connection -TimeoutSeconds, Process.CommandLine)
+PowerShellVersion = '7.0'
 
 # Name of the PowerShell host required by this module
 # PowerShellHostName = ''
@@ -51,7 +52,8 @@ Description = 'relaxed IT Tools'
 # ProcessorArchitecture = ''
 
 # Modules that must be imported into the global environment prior to importing this module
-# RequiredModules = @()
+# core module first: Write-RelaxedIT etc. (no version pin, the bootstrap picks a working core version)
+RequiredModules = @('RelaxedIT')
 
 # Assemblies that must be loaded prior to importing this module
 # RequiredAssemblies = @()

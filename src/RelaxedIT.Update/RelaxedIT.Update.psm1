@@ -8,6 +8,10 @@ $script:RelaxedITRoot = if ($env:ProgramData) { Join-Path $env:ProgramData "Rela
 $script:RelaxedITModules = @("RelaxedIT", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Update")
 $script:RelaxedITTaskName = "RelaxedIT Update Task"
 $script:RelaxedITTaskPath = "\RelaxedIT\"
+# bump when the task definition changes: self heal re-registers a task with an older tag
+$script:RelaxedITTaskTag = "[task-v2]"
+# must stay above the sum of the step timeouts (self update + resources + patch 120 min + drivers 20 min)
+$script:RelaxedITTaskLimitHours = 4
 
 function Test-RelaxedIT.Update
 {
@@ -175,6 +179,8 @@ function Invoke-RelaxedITChildProcess
     {
         throw "pwsh 7 not found"
     }
+    # only a terminating error (throw / -ErrorAction Stop) gives exit 1. Non terminating errors and native exit codes
+    # inside $Command do not: commands that must fail the step have to throw.
     $wrapped = "try { $Command; exit 0 } catch { Write-Error `$_; exit 1 }"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped))
 
@@ -368,6 +374,52 @@ function Remove-RelaxedITOldModuleVersion
     return $removed
 }
 
+function Get-RelaxedITBadModuleVersion
+{
+    <#
+    .SYNOPSIS
+        Versions of a module that failed the import test after install (badversions.json). They are never installed again.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string]$Path = (Join-Path $script:RelaxedITRoot "badversions.json")
+    )
+    if (-not (Test-Path -Path $Path)) { return @() }
+    try
+    {
+        $json = Get-Content -Path $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        return @($json.$Name | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    }
+    catch
+    {
+        return @()
+    }
+}
+
+function Add-RelaxedITBadModuleVersion
+{
+    param (
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Version,
+        [string]$Path = (Join-Path $script:RelaxedITRoot "badversions.json")
+    )
+    $data = [ordered]@{}
+    if (Test-Path -Path $Path)
+    {
+        try
+        {
+            $json = Get-Content -Path $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            foreach ($p in $json.PSObject.Properties) { $data[$p.Name] = @($p.Value) }
+        }
+        catch { }
+    }
+    $list = @($data[$Name] | Where-Object { $_ }) + $Version | Select-Object -Unique
+    $data[$Name] = @($list)
+    $dir = Split-Path -Path $Path
+    if ($dir -and -not (Test-Path -Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    ([pscustomobject]$data) | ConvertTo-Json -Depth 3 | Set-Content -Path $Path -Encoding UTF8
+}
+
 Function Update-RelaxedITModuleAndRemoveOld
 {
     <#
@@ -394,6 +446,12 @@ Function Update-RelaxedITModuleAndRemoveOld
         try
         {
             $candidates = @(Find-Module -Name $ModuleName -AllVersions -Repository PSGallery -ErrorAction Stop)
+            # a version that did not import here once is skipped for good (otherwise: install + rollback every hour)
+            $bad = @(Get-RelaxedITBadModuleVersion -Name $ModuleName)
+            if ($bad.Count -gt 0)
+            {
+                $candidates = @($candidates | Where-Object { $bad -notcontains [string]$_.Version })
+            }
             $target = Select-RelaxedITModuleVersion -Candidates $candidates -Ring $Ring -DelayHours $DelayHours
             if (-not $target)
             {
@@ -416,8 +474,9 @@ Function Update-RelaxedITModuleAndRemoveOld
 
                 if (-not (Test-RelaxedITModuleImport -Name $ModuleName -Version $target.Version.ToString()))
                 {
-                    Write-RelaxedIT -logtext "[ERR] ""$ModuleName"" $($target.Version) does not import -> rollback to $from" -ForegroundColor Red
+                    Write-RelaxedIT -logtext "[ERR] ""$ModuleName"" $($target.Version) does not import -> rollback to $from, version marked bad (badversions.json)" -ForegroundColor Red
                     Uninstall-Module -Name $ModuleName -RequiredVersion $target.Version.ToString() -Force -ErrorAction SilentlyContinue
+                    Add-RelaxedITBadModuleVersion -Name $ModuleName -Version $target.Version.ToString()
                     $allOk = $false
                     continue
                 }
@@ -636,6 +695,42 @@ function Install-RelaxedITBootstrap
     return $true
 }
 
+function Get-RelaxedITTaskCommand
+{
+    <#
+    .SYNOPSIS
+        What the SYSTEM task runs (Windows PowerShell 5.1): bootstrap.ps1, and when that file is gone, it first copies
+        it back from the newest installed RelaxedIT.Update (Program Files, admin only). So a deleted bootstrap heals itself.
+        Exit code 5 = bootstrap missing and no module to restore it from.
+    #>
+    return @'
+$b = Join-Path $env:ProgramData 'RelaxedIT\bootstrap.ps1'
+if (-not (Test-Path $b))
+{
+    $src = $null; $best = $null
+    foreach ($r in @((Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'), (Join-Path $env:ProgramFiles 'PowerShell\Modules')))
+    {
+        foreach ($d in @(Get-ChildItem -Path (Join-Path $r 'RelaxedIT.Update') -Directory -ErrorAction SilentlyContinue))
+        {
+            $v = $null
+            if ([version]::TryParse($d.Name, [ref]$v) -and (Test-Path (Join-Path $d.FullName 'bootstrap.ps1')) -and ($null -eq $best -or $v -gt $best))
+            {
+                $best = $v; $src = Join-Path $d.FullName 'bootstrap.ps1'
+            }
+        }
+    }
+    if (-not $src) { exit 5 }
+    New-Item -ItemType Directory -Path (Split-Path $b) -Force | Out-Null
+    Copy-Item -Path $src -Destination $b -Force
+    $logDir = Join-Path $env:ProgramData 'RelaxedIT\logs'
+    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+    Add-Content -Path (Join-Path $logDir ('bootstrap_' + (Get-Date).ToString('yyyy-MM') + '.log')) -Value ((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd  HH:mm:ss') + ' Utc [REPAIR] bootstrap.ps1 was missing, restored from ' + $src)
+}
+& $b
+exit $LASTEXITCODE
+'@
+}
+
 function Register-RelaxedITTask
 {
     <#
@@ -646,10 +741,10 @@ function Register-RelaxedITTask
         Triggers: hourly, at startup, at logon. The real intervals (8 h patching, 72 h self update) are
         decided by timestamps inside RelaxedIT.Update.Task, so a PC that is only on for an hour catches up.
     #>
-    $bootstrap = Join-Path $script:RelaxedITRoot "bootstrap.ps1"
     $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-RelaxedITTaskCommand)))
     $action = New-ScheduledTaskAction -Execute $powershell `
-        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$bootstrap`""
+        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encoded"
 
     # no RepetitionDuration = repeat indefinitely (Windows 10 / Server 2016 and newer)
     $hourly = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date.AddMinutes(20)) -RepetitionInterval (New-TimeSpan -Hours 1)
@@ -658,7 +753,7 @@ function Register-RelaxedITTask
 
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -StartWhenAvailable -RunOnlyIfNetworkAvailable -DontStopOnIdleEnd `
-        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 3) `
+        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours $script:RelaxedITTaskLimitHours) `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 15)
 
     $principal = New-ScheduledTaskPrincipal -UserId "S-1-5-18" -LogonType ServiceAccount -RunLevel Highest
@@ -666,7 +761,7 @@ function Register-RelaxedITTask
     try
     {
         Register-ScheduledTask -TaskName $script:RelaxedITTaskName -TaskPath $script:RelaxedITTaskPath `
-            -Description "RelaxedIT: self update + 3rd party patching (runs bootstrap.ps1)" `
+            -Description "RelaxedIT: self update + 3rd party patching (runs bootstrap.ps1) $($script:RelaxedITTaskTag)" `
             -Action $action -Trigger $hourly, $startup, $logon -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
         Write-RelaxedIT -logtext "[INF] scheduled task ""$($script:RelaxedITTaskPath)$($script:RelaxedITTaskName)"" registered."
         return $true
@@ -688,12 +783,13 @@ function Test-RelaxedITTask
 {
     <#
     .SYNOPSIS
-        $true when the task exists, is enabled, runs the bootstrap and has all 3 triggers.
+        $true when the task exists, is enabled, has the current definition (tag in the description) and all 3 triggers.
+        An older definition (e.g. from 0.1.x without the bootstrap fallback) counts as changed and is re-registered.
     #>
     $task = Get-ScheduledTask -TaskName $script:RelaxedITTaskName -TaskPath $script:RelaxedITTaskPath -ErrorAction SilentlyContinue
     if (-not $task) { return $false }
     if ($task.State -eq "Disabled") { return $false }
-    if (-not ($task.Actions | Where-Object { $_.Arguments -match "bootstrap\.ps1" })) { return $false }
+    if (-not "$($task.Description)".Contains($script:RelaxedITTaskTag)) { return $false }
     if (@($task.Triggers).Count -lt 3) { return $false }
     return $true
 }
@@ -792,10 +888,12 @@ function RelaxedIT.Resources.OneclickInstall
     if ($pwsh)
     {
         $null = Invoke-RelaxedITStep "RelaxedIT modules" {
-            & $pwsh -NoProfile -ExecutionPolicy Bypass -Command "Import-Module RelaxedIT.Update; `$null = RelaxedIT.Update.All -Scope '$Scope'" | Out-Host
+            & $pwsh -NoProfile -ExecutionPolicy Bypass -Command "Import-Module RelaxedIT.Update; if (-not (RelaxedIT.Update.All -Scope '$Scope')) { exit 1 }" | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "RelaxedIT.Update.All in pwsh exit code $LASTEXITCODE (see log)" }
         }
         $null = Invoke-RelaxedITStep "AzLog packages" {
-            & $pwsh -NoProfile -ExecutionPolicy Bypass -Command "Import-Module RelaxedIT.AzLog; Install-RelaxedITAzLogPackage" | Out-Host
+            & $pwsh -NoProfile -ExecutionPolicy Bypass -Command "Import-Module RelaxedIT.AzLog -ErrorAction Stop; Install-RelaxedITAzLogPackage" | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Install-RelaxedITAzLogPackage in pwsh exit code $LASTEXITCODE" }
         }
     }
     else
@@ -848,7 +946,7 @@ function Test-RelaxedITInstallation
     $choco = Get-RelaxedITChocoPath
     Add-Check "chocolatey" ([bool]$choco) "$choco"
 
-    foreach ($m in @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.3rdParty", "RelaxedIT.AzLog", "RelaxedIT.Tools"))
+    foreach ($m in @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.3rdParty", "RelaxedIT.AzLog", "RelaxedIT.Tools", "RelaxedIT.EnergySaver"))
     {
         # file system view of both machine wide roots: Get-Module -ListAvailable in Windows PowerShell 5.1 (install.ps1)
         # does not see Program Files\PowerShell\Modules, where the pwsh self update installs
@@ -1160,7 +1258,8 @@ function Test-RelaxedITCompareLastRun
     #>
 
     param (
-        [string]$LastrunTime = "C:\ProgramData\RelaxedIT\Update.Task.json",
+        # own temp folder: before, the test files (recent/old/malformed.json) were left in C:\ProgramData\RelaxedIT
+        [string]$LastrunTime = (Join-Path ([System.IO.Path]::GetTempPath()) ("RelaxedIT-CompareLastRun-" + [guid]::NewGuid().ToString("N") + "\Update.Task.json")),
         [int]$MaxHours = 72
     )
 
@@ -1196,7 +1295,8 @@ function Test-RelaxedITCompareLastRun
     if (-not $resD) { $failures += "MalformedJSON expected true, got false" }
 
     # Clean up temp files
-    # Remove-Item (Join-Path $TempDir "*") -ErrorAction SilentlyContinue
+    foreach ($f in @($fileA, $fileB, $fileC, $fileD)) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }
+    if (-not (Get-ChildItem -Path $TempDir -Force -ErrorAction SilentlyContinue)) { Remove-Item -Path $TempDir -Force -ErrorAction SilentlyContinue }
 
     if ($failures.Count -eq 0)
     {
