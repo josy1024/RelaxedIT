@@ -23,7 +23,7 @@ Describe "build.ps1" {
         & $pwsh -NoProfile -NonInteractive -File (Join-Path $script:repo "build.ps1") -Version 9.8.7 -OutDir $script:out | Out-Null
         $LASTEXITCODE | Should -Be 0
 
-        foreach ($name in @("RelaxedIT", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Update"))
+        foreach ($name in @("RelaxedIT", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Search", "RelaxedIT.Update"))
         {
             (Import-PowerShellDataFile -Path (Join-Path $script:out "$name/$name.psd1")).ModuleVersion | Should -Be "9.8.7"
         }

@@ -10,6 +10,17 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Added: RelaxedIT.Search, local search for a small LLM context (2026-12-07)
+
+- new extra module `RelaxedIT.Search` (PS 5.1 + pwsh 7, Gallery only, not installed on clients, not in the self update).
+- `Search-RelaxedText prusa -Path ...\brain.md`: searches the start file and everything it links to
+  (`[text](x.md)`, `[[x]]`, up to `-Depth 2`); `-DeepIndex` or a folder as start point searches the whole folder.
+  Hits come with `-Context 3` lines before/after; `-AsText` gives one compact block for an LLM, capped at `-MaxChars`.
+- start point from `$env:RelaxedIT_Brain` or `-Brain <Name>` -> `$env:RelaxedIT_Brain_<Name>`.
+- every search is kept in `$global:RelaxedITContext`, `$env:RelaxedIT_Kontext` (last search as text) and
+  `%LOCALAPPDATA%\RelaxedIT\context.jsonl` (last 50, also readable by a new process / harness).
+  `Show-RelaxedContext` (alias `RelaxedIT.Explain`) shows it again, `-List`, `-Clear`.
+
 ### Changed: task steps as data + run.json (2026-12-07)
 
 - `RelaxedIT.Update.Task` runs its steps from one list (`Get-RelaxedITTaskStep`: name, phase, required, script).
