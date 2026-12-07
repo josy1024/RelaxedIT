@@ -1,4 +1,4 @@
-# BootstrapVersion: 1
+# BootstrapVersion: 2
 <#
 .SYNOPSIS
     RelaxedIT bootstrap - the scheduled task runs THIS file, never a module directly.
@@ -96,8 +96,24 @@ function Invoke-Pwsh
 function Get-UpdateModuleVersions
 {
     # every installed RelaxedIT.Update version, newest first
-    $mods = @(Get-Module -ListAvailable -Name "RelaxedIT.Update" -ErrorAction SilentlyContinue)
-    return @($mods | Sort-Object -Property Version -Descending | ForEach-Object { $_.Version.ToString() } | Select-Object -Unique)
+    # PS 5.1 does not see pwsh 7's module folder (Program Files\PowerShell\Modules), where the self update installs.
+    # So read both machine wide folders from disk as well.
+    $versions = @()
+    $versions += @(Get-Module -ListAvailable -Name "RelaxedIT.Update" -ErrorAction SilentlyContinue | ForEach-Object { $_.Version })
+    foreach ($r in @((Join-Path $env:ProgramFiles "WindowsPowerShell\Modules"), (Join-Path $env:ProgramFiles "PowerShell\Modules")))
+    {
+        $base = Join-Path $r "RelaxedIT.Update"
+        if (-not (Test-Path -Path $base)) { continue }
+        foreach ($dir in @(Get-ChildItem -Path $base -Directory -ErrorAction SilentlyContinue))
+        {
+            $v = $null
+            if ([version]::TryParse($dir.Name, [ref]$v) -and (Test-Path -Path (Join-Path $dir.FullName "RelaxedIT.Update.psd1")))
+            {
+                $versions += $v
+            }
+        }
+    }
+    return @($versions | Sort-Object -Descending -Unique | ForEach-Object { $_.ToString() })
 }
 
 function Find-WorkingVersion

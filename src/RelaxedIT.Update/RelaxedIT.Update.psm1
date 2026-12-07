@@ -240,29 +240,86 @@ function Test-RelaxedITModuleImport
     return ($code -eq 0)
 }
 
+function Get-RelaxedITModuleRoot
+{
+    <#
+    .SYNOPSIS
+        Machine wide module folders. Windows PowerShell 5.1 (install.ps1, bootstrap) installs to WindowsPowerShell\Modules,
+        pwsh 7 (the update task) to PowerShell\Modules. Both must be looked at, Get-InstalledModule only sees its own edition.
+    #>
+    $roots = @()
+    if ($env:ProgramFiles)
+    {
+        $roots += (Join-Path $env:ProgramFiles "WindowsPowerShell\Modules")
+        $roots += (Join-Path $env:ProgramFiles "PowerShell\Modules")
+    }
+    return @($roots | Where-Object { Test-Path -Path $_ })
+}
+
+function Get-RelaxedITInstalledModuleVersion
+{
+    <#
+    .SYNOPSIS
+        Every installed version folder of a module in the machine wide roots, newest first.
+        Reads the file system, so it also finds versions without PowerShellGet metadata and from the other PowerShell edition.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string[]]$Root = (Get-RelaxedITModuleRoot)
+    )
+    $found = @()
+    foreach ($r in $Root)
+    {
+        $base = Join-Path $r $Name
+        if (-not (Test-Path -Path $base)) { continue }
+        foreach ($dir in @(Get-ChildItem -Path $base -Directory -ErrorAction SilentlyContinue))
+        {
+            $v = $null
+            if ([version]::TryParse($dir.Name, [ref]$v))
+            {
+                $found += [pscustomobject]@{ Name = $Name; Version = $v; Path = $dir.FullName }
+            }
+        }
+    }
+    return @($found | Sort-Object -Property Version -Descending)
+}
+
 function Remove-RelaxedITOldModuleVersion
 {
     <#
     .SYNOPSIS
-        Keeps the newest -Keep versions (default 2 = current + N-1 as fallback for the bootstrap) and removes the rest.
+        Keeps the newest -Keep versions (default 2 = current + N-1 as fallback for the bootstrap) and removes the rest,
+        in both machine wide roots (WindowsPowerShell + PowerShell). Versions loaded in this session are never removed.
     #>
     param (
         [Parameter(Mandatory = $true)][string]$Name,
-        [int]$Keep = 2
+        [int]$Keep = 2,
+        [string[]]$Root = (Get-RelaxedITModuleRoot)
     )
-    $all = @(Get-InstalledModule -Name $Name -AllVersions -ErrorAction SilentlyContinue | Sort-Object -Property { [version]$_.Version } -Descending)
-    foreach ($old in ($all | Select-Object -Skip $Keep))
+    $all = @(Get-RelaxedITInstalledModuleVersion -Name $Name -Root $Root)
+    $keepVersions = @($all | Select-Object -ExpandProperty Version -Unique | Sort-Object -Descending | Select-Object -First $Keep)
+    $loaded = @(Get-Module -Name $Name -ErrorAction SilentlyContinue | ForEach-Object { $_.Version })
+    $removed = 0
+    foreach ($old in $all)
     {
+        if ($keepVersions -contains $old.Version) { continue }
+        if ($loaded -contains $old.Version)
+        {
+            Write-RelaxedIT -logtext "[SKIP] ""$Name"" $($old.Version) is loaded, removing it next run"
+            continue
+        }
         try
         {
-            Uninstall-Module -Name $Name -RequiredVersion $old.Version -Force -ErrorAction Stop
-            Write-RelaxedIT -logtext "[INF] removed old version ""$($old.Version)"" of ""$Name"""
+            Remove-Item -Path $old.Path -Recurse -Force -ErrorAction Stop
+            Write-RelaxedIT -logtext "[INF] removed old version ""$($old.Version)"" of ""$Name"": ""$($old.Path)"""
+            $removed++
         }
         catch
         {
-            Write-RelaxedIT -logtext "[WRN] could not remove ""$Name"" $($old.Version): $($_.Exception.Message)"
+            Write-RelaxedIT -logtext "[WRN] could not remove ""$Name"" $($old.Version) ""$($old.Path)"": $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
+    return $removed
 }
 
 Function Update-RelaxedITModuleAndRemoveOld
@@ -298,8 +355,8 @@ Function Update-RelaxedITModuleAndRemoveOld
                 continue
             }
 
-            $current = Get-InstalledModule -Name $ModuleName -AllVersions -ErrorAction SilentlyContinue |
-                Sort-Object -Property { [version]$_.Version } -Descending | Select-Object -First 1
+            # file system view: also sees versions installed by Windows PowerShell 5.1 (install.ps1)
+            $current = Get-RelaxedITInstalledModuleVersion -Name $ModuleName | Select-Object -First 1
 
             if ($current -and ([version]$current.Version -ge $target.Version))
             {
@@ -320,7 +377,7 @@ Function Update-RelaxedITModuleAndRemoveOld
                 }
             }
 
-            Remove-RelaxedITOldModuleVersion -Name $ModuleName -Keep $Keep
+            $null = Remove-RelaxedITOldModuleVersion -Name $ModuleName -Keep $Keep
         }
         catch
         {
