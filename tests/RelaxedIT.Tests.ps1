@@ -1,4 +1,4 @@
-#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+﻿#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
 
 BeforeAll {
     $repo = Split-Path -Parent $PSScriptRoot
@@ -78,3 +78,36 @@ Describe "Start-RelaxedLog -Daily" {
         }
     }
 }
+
+Describe "Log date helpers" {
+    It "use the -date parameter (it was ignored before)" {
+        $d = [datetime]::SpecifyKind([datetime]"2026-01-02 03:04:05", [DateTimeKind]::Utc)
+        Get-LogDateString -date $d | Should -Be "2026-01-02  03:04:05 Utc"
+        Get-LogDateFileString -date $d | Should -Be "2026-01-02___0304_05_Utc"
+    }
+}
+
+Describe "Get-RelaxedITConfig" {
+    It "returns nothing (no exception) for a missing or broken file" {
+        $before = $env:relaxedlog
+        $env:relaxedlog = "nolog"
+        try
+        {
+            Get-RelaxedITConfig -config (Join-Path $script:tmp "missing.json") 6>$null | Should -BeNullOrEmpty
+            $bad = Join-Path $script:tmp "bad.json"
+            "{ broken" | Set-Content -Path $bad
+            Get-RelaxedITConfig -config $bad 6>$null | Should -BeNullOrEmpty
+        }
+        finally
+        {
+            $env:relaxedlog = $before
+        }
+    }
+
+    It "reads UTF-8 without BOM correctly and filters by id" {
+        $p = Join-Path $script:tmp "cfg.json"
+        [System.IO.File]::WriteAllText($p, '[{"id":"a","name":"Gr' + [char]0x00FC + 'n"},{"id":"b","name":"x"}]', (New-Object System.Text.UTF8Encoding($false)))
+        (Get-RelaxedITConfig -config $p -match "a").name | Should -Be ("Gr" + [char]0x00FC + "n")
+    }
+}
+

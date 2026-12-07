@@ -202,6 +202,29 @@ Describe "winget exit codes when listing" {
     }
 }
 
+Describe "winget ids cut off by winget" {
+    It "detects the ellipsis winget uses for cut columns" {
+        Test-RelaxedITWingetTruncated -Text ("Microsoft.VisualStudio.2022.Comm" + [char]0x2026) | Should -BeTrue
+        Test-RelaxedITWingetTruncated -Text "Mozilla.Firefox.de" | Should -BeFalse
+    }
+
+    It "skips cut ids instead of trying to upgrade them" {
+        $cut = "Microsoft.VisualStudio.2022.Comm" + [char]0x2026
+        Mock -ModuleName RelaxedIT.3rdParty Invoke-RelaxedITWinget {
+            [pscustomobject]@{ ExitCode = 0; Lines = @(
+                    "Name                 Id                                 Version  Available  Source",
+                    "----------------------------------------------------------------------------------",
+                    ("Visual Studio        " + ("Microsoft.VisualStudio.2022.Comm" + [char]0x2026).PadRight(35) + "17.1     17.2       winget"),
+                    "VLC media player     VideoLAN.VLC                       3.0.20   3.0.21     winget"
+                ) }
+        }
+        $rows = @(Get-RelaxedITWingetOutdated)
+        $rows.Count | Should -Be 1
+        $rows[0].Id | Should -Be "VideoLAN.VLC"
+        $rows.Id | Should -Not -Contain $cut
+    }
+}
+
 Describe "Get-RelaxedITTailText" {
     It "keeps the last non empty lines without progress garbage" {
         $t = Get-RelaxedITTailText -Lines @("a", "", "  - ", "b", "x`rc") -Count 2

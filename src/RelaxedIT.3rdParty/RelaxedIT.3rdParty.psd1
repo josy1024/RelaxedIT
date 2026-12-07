@@ -51,7 +51,8 @@ PowerShellVersion = '5.1'
 # ProcessorArchitecture = ''
 
 # Modules that must be imported into the global environment prior to importing this module
-# RequiredModules = @()
+# core module first: Write-RelaxedIT etc. (no version pin, the bootstrap picks a working core version)
+RequiredModules = @('RelaxedIT')
 
 # Assemblies that must be loaded prior to importing this module
 # RequiredAssemblies = @()
@@ -110,6 +111,7 @@ FunctionsToExport = 'Add-RelaxedIT3rdPartyHistory',
                'Test-RelaxedITUserLocked', 
                'Test-RelaxedITVoiceAllowed', 
                'Test-RelaxedITWingetListExitCode', 
+               'Test-RelaxedITWingetTruncated', 
                'Update-RelaxedIT3rdPartyPending', 
                'Write-RelaxedITJsonFile'
 

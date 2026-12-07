@@ -51,7 +51,8 @@ Description = 'relaxed IT Update'
 # ProcessorArchitecture = ''
 
 # Modules that must be imported into the global environment prior to importing this module
-# RequiredModules = @()
+# core module first: Write-RelaxedIT etc. (no version pin, the bootstrap picks a working core version)
+RequiredModules = @('RelaxedIT')
 
 # Assemblies that must be loaded prior to importing this module
 # RequiredAssemblies = @()
@@ -69,8 +70,10 @@ Description = 'relaxed IT Update'
 # NestedModules = @()
 
 # Functions to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no functions to export.
-FunctionsToExport = 'Compare-LastRun', 
+FunctionsToExport = 'Add-RelaxedITBadModuleVersion', 
+               'Compare-LastRun', 
                'Get-RelaxedIT3rdPartyLastRun', 
+               'Get-RelaxedITBadModuleVersion', 
                'Get-RelaxedITBootstrapVersion', 
                'Get-RelaxedITChocoPath', 
                'Get-RelaxedITClientConfig', 
@@ -78,6 +81,7 @@ FunctionsToExport = 'Compare-LastRun',
                'Get-RelaxedITModuleManifest', 
                'Get-RelaxedITModuleRoot', 
                'Get-RelaxedITPwshPath', 
+               'Get-RelaxedITTaskCommand', 
                'Get-RelaxedITTaskExitCode', 
                'Import-RelaxedITModuleNewest', 
                'Install-RelaxedITBootstrap', 
