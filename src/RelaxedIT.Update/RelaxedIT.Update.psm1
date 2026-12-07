@@ -381,10 +381,115 @@ function Remove-RelaxedITOldModuleVersion
             Remove-Item -Path $old.Path -Recurse -Force -ErrorAction Stop
             Write-RelaxedIT -logtext "[INF] removed old version ""$($old.Version)"" of ""$Name"": ""$($old.Path)"""
             $removed++
+            # no empty <root>\<Name> folder left behind (e.g. WindowsPowerShell\Modules\RelaxedIT after its last version)
+            $parent = Split-Path -Path $old.Path -Parent
+            if (-not (Get-ChildItem -Path $parent -Force -ErrorAction SilentlyContinue)) { Remove-Item -Path $parent -Force -ErrorAction SilentlyContinue }
         }
         catch
         {
             Write-RelaxedIT -logtext "[WRN] could not remove ""$Name"" $($old.Version) ""$($old.Path)"": $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    return $removed
+}
+
+function Get-RelaxedITInstalledModuleName
+{
+    <#
+    .SYNOPSIS
+        Names of all RelaxedIT* modules in the machine wide roots (also ones that are not in the self update list).
+    #>
+    param (
+        [string[]]$Root = (Get-RelaxedITModuleRoot)
+    )
+    $names = foreach ($r in $Root)
+    {
+        Get-ChildItem -Path $r -Directory -Filter "RelaxedIT*" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
+    }
+    return @($names | Sort-Object -Unique)
+}
+
+function Remove-RelaxedITOldModuleVersions
+{
+    <#
+    .SYNOPSIS
+        Cleanup of old versions for every installed RelaxedIT module. Runs on every task run (file system only, cheap).
+    .DESCRIPTION
+        Before, the cleanup only ran together with the self update (every 72 h). The version the running task had loaded
+        is skipped, so right after an update the old one stayed up to 72 h, and longer if the next self update again ran
+        on an old version. Now it is gone one hour later.
+    #>
+    param (
+        [int]$Keep = 2,
+        [string[]]$Root = (Get-RelaxedITModuleRoot)
+    )
+    $total = 0
+    foreach ($name in (Get-RelaxedITInstalledModuleName -Root $Root))
+    {
+        $total += [int](Remove-RelaxedITOldModuleVersion -Name $name -Keep $Keep -Root $Root)
+    }
+    return $total
+}
+
+function Get-RelaxedITCurrentUserModuleRoot
+{
+    <#
+    .SYNOPSIS
+        The current user's module folders (CurrentUser scope) of both PowerShell editions. Can be OneDrive redirected.
+    #>
+    $docs = [Environment]::GetFolderPath("MyDocuments")
+    if (-not $docs) { return @() }
+    return @((Join-Path $docs "PowerShell\Modules"), (Join-Path $docs "WindowsPowerShell\Modules") | Where-Object { Test-Path -Path $_ })
+}
+
+function Get-RelaxedITCurrentUserModule
+{
+    <#
+    .SYNOPSIS
+        RelaxedIT* module folders in the CurrentUser scope (old 0.0.x installs with -Scope CurrentUser).
+    .DESCRIPTION
+        The SYSTEM task never sees or uses them. But in the user's own PowerShell they come first in PSModulePath,
+        so "Import-Module RelaxedIT" there can load an old 0.0.x instead of the current version from Program Files.
+    #>
+    param (
+        [string[]]$Root = (Get-RelaxedITCurrentUserModuleRoot)
+    )
+    $found = foreach ($r in $Root)
+    {
+        Get-ChildItem -Path $r -Directory -Filter "RelaxedIT*" -ErrorAction SilentlyContinue
+    }
+    return @($found)
+}
+
+function Remove-RelaxedITCurrentUserModule
+{
+    <#
+    .SYNOPSIS
+        Removes the RelaxedIT* modules from the CURRENT USER's module folders. Run it as that user, not as SYSTEM.
+        The machine wide installation in Program Files is not touched.
+    .EXAMPLE
+        Remove-RelaxedITCurrentUserModule -WhatIf    # show what would be removed
+        Remove-RelaxedITCurrentUserModule            # remove
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [string[]]$Root = (Get-RelaxedITCurrentUserModuleRoot)
+    )
+    $removed = 0
+    foreach ($dir in (Get-RelaxedITCurrentUserModule -Root $Root))
+    {
+        if ($PSCmdlet.ShouldProcess($dir.FullName, "Remove RelaxedIT module (CurrentUser scope)"))
+        {
+            try
+            {
+                Remove-Item -Path $dir.FullName -Recurse -Force -ErrorAction Stop
+                Write-RelaxedIT -logtext "[INF] removed ""$($dir.FullName)"""
+                $removed++
+            }
+            catch
+            {
+                Write-RelaxedIT -logtext "[WRN] could not remove ""$($dir.FullName)"" (module loaded in another window?): $($_.Exception.Message)" -ForegroundColor Yellow
+            }
         }
     }
     return $removed
@@ -1014,6 +1119,12 @@ function Test-RelaxedITInstallation
     $cfg = Get-RelaxedITClientConfig
     Add-Check "client ring" $true "ring $($cfg.ring) (delay $($cfg.ringDelayHours) h)"
 
+    # the SYSTEM task never touches user profiles. Old CurrentUser installs are only reported here (this test runs as
+    # the user), with the command the user can run himself.
+    $userMods = @(Get-RelaxedITCurrentUserModule)
+    $userDetail = if ($userMods.Count -gt 0) { "$($userMods.Count) folder(s) in $((Get-RelaxedITCurrentUserModuleRoot) -join ', ') -> as this user: Remove-RelaxedITCurrentUserModule -WhatIf, then without -WhatIf" } else { "none" }
+    Add-Check "no old RelaxedIT copies in the CurrentUser scope" ($userMods.Count -eq 0) $userDetail "WRN"
+
     $azlog = Join-Path $script:RelaxedITRoot "azlog.json"
     $azOk = $false
     $azKey = $false
@@ -1144,6 +1255,13 @@ function Get-RelaxedITTaskStep
                     $null = Install-RelaxedITAzLogPackage
                     Update-LastRunTime -LastrunTime $resStamp
                 }
+            }
+        }
+        [pscustomobject]@{ Name = "module cleanup"; When = "always"; Required = $false; Script = {
+                # every run, not only with the 72 h self update: keeps newest 2 versions per module (both roots)
+                param($ctx)
+                $removed = Remove-RelaxedITOldModuleVersions -Keep 2
+                if ($removed -gt 0) { Write-RelaxedIT -logtext "[INF] removed $removed old module version(s)" }
             }
         }
         [pscustomobject]@{ Name = "log cleanup"; When = "always"; Required = $false; Script = {

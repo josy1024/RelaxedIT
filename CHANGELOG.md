@@ -42,6 +42,15 @@ missing version numbers are for refactoring, tests and code optimisations.
 - bootstrap.ps1 (v2) also finds RelaxedIT.Update versions that the pwsh self update installed to `PowerShell\Modules`,
   which Windows PowerShell 5.1 does not list.
 
+### Module cleanup on every run (2026-12-07)
+
+- old module versions are cleaned up on every task run (all `RelaxedIT*` modules in both machine wide folders), not
+  only with the 72 h self update. Before, the version the running task had loaded stayed until the next self update.
+  Empty module folders are removed too.
+- old CurrentUser installs (`Documents\PowerShell\Modules`, `Documents\WindowsPowerShell\Modules`) are reported by
+  `Test-RelaxedITInstallation`; the user removes them himself with `Remove-RelaxedITCurrentUserModule` (-WhatIf first).
+  The SYSTEM task never touches user profiles.
+
 ### Robustness review, part 2 (2026-12-07)
 
 - SYSTEM task restores a deleted `bootstrap.ps1` from the newest RelaxedIT.Update module before running it; task
