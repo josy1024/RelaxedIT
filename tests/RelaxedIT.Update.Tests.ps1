@@ -362,3 +362,44 @@ Describe "RelaxedIT.Update.Task orchestrator (mocked steps, run.json, reporters)
         @((Get-RelaxedITRun -Root $script:root).steps | Where-Object { $_.name -like "report azlog*" -and $_.status -eq "error" }).Count | Should -Be 2
     }
 }
+
+Describe "Remove-RelaxedITOldModuleVersions (every task run, all RelaxedIT* modules)" {
+    It "cleans every RelaxedIT* module in both roots, keeps the newest 2" {
+        $winps = Join-Path $script:tmp ("winps-" + [guid]::NewGuid())
+        $core = Join-Path $script:tmp ("core-" + [guid]::NewGuid())
+        # layout from a real client after v0.1.5: 0.1.1 left in both roots
+        foreach ($p in @("$winps/RelaxedIT.FakeA/0.1.1", "$core/RelaxedIT.FakeA/0.1.1", "$core/RelaxedIT.FakeA/0.1.3", "$core/RelaxedIT.FakeA/0.1.5",
+                "$core/RelaxedIT.FakeB/0.1.3", "$core/RelaxedIT.FakeB/0.1.5", "$core/Other.Module/1.0.0", "$core/Other.Module/0.9.0"))
+        {
+            New-Item -ItemType Directory -Path $p -Force | Out-Null
+        }
+        Remove-RelaxedITOldModuleVersions -Keep 2 -Root $winps, $core | Should -Be 2
+        Test-Path "$winps/RelaxedIT.FakeA/0.1.1" | Should -BeFalse
+        Test-Path "$core/RelaxedIT.FakeA/0.1.1" | Should -BeFalse
+        Test-Path "$core/RelaxedIT.FakeA/0.1.3" | Should -BeTrue
+        Test-Path "$core/RelaxedIT.FakeB/0.1.3" | Should -BeTrue
+        Test-Path "$core/Other.Module/0.9.0" | Should -BeTrue
+    }
+}
+
+Describe "CurrentUser scope (reported, removed only by the user himself)" {
+    It "finds and removes only RelaxedIT* folders, -WhatIf removes nothing" {
+        $docs = Join-Path $script:tmp ("docs-" + [guid]::NewGuid())
+        foreach ($p in @("$docs/RelaxedIT/0.0.26", "$docs/RelaxedIT.Update/0.0.17", "$docs/Pester/5.6.1"))
+        {
+            New-Item -ItemType Directory -Path $p -Force | Out-Null
+        }
+        @(Get-RelaxedITCurrentUserModule -Root $docs).Count | Should -Be 2
+        Remove-RelaxedITCurrentUserModule -Root $docs -WhatIf | Should -Be 0
+        Test-Path "$docs/RelaxedIT" | Should -BeTrue
+        Remove-RelaxedITCurrentUserModule -Root $docs -Confirm:$false | Should -Be 2
+        Test-Path "$docs/RelaxedIT" | Should -BeFalse
+        Test-Path "$docs/Pester" | Should -BeTrue
+    }
+
+    It "the task has a module cleanup step that runs every time" {
+        $step = Get-RelaxedITTaskStep | Where-Object { $_.Name -eq "module cleanup" }
+        $step.When | Should -Be "always"
+    }
+}
+
