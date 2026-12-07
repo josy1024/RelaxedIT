@@ -18,7 +18,9 @@ Description = 'relaxed IT Search: local scripted search (Markdown brain, later C
 
 PowerShellVersion = '5.1'
 
-FunctionsToExport = 'Get-RelaxedContextPath',
+FunctionsToExport = 'Add-RelaxedContext',
+               'Find-RelaxedCommand',
+               'Get-RelaxedContextPath',
                'Search-RelaxedText',
                'Show-RelaxedContext'
 

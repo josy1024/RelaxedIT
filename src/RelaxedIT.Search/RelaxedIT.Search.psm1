@@ -25,6 +25,38 @@ function Get-RelaxedContextPath
     return (Join-Path (Join-Path $base "RelaxedIT") "context.jsonl")
 }
 
+function Add-RelaxedContext
+{
+    <#
+    .SYNOPSIS
+        Stores one search result in the context: $global:RelaxedITContext, $env:RelaxedIT_Kontext (its text) and the context file.
+    .DESCRIPTION
+        Used by Search-RelaxedText and Find-RelaxedCommand. Entry needs at least Time, Command, Pattern, Source, Files, Hits, Text.
+        The context file keeps the last 50 entries, one JSON line each.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [object]$Entry
+    )
+
+    if (-not $global:RelaxedITContext) { $global:RelaxedITContext = [System.Collections.Generic.List[object]]::new() }
+    $global:RelaxedITContext.Add($Entry)
+    $env:RelaxedIT_Kontext = $Entry.Text
+    try
+    {
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $file = Get-RelaxedContextPath
+        $dir = Split-Path -Parent $file
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $old = @()
+        if (Test-Path -LiteralPath $file) { $old = @([System.IO.File]::ReadAllLines($file, $utf8) | Where-Object { $_ }) }
+        $keep = @($old | Select-Object -Last ($script:MaxContextEntries - 1)) + @($Entry | ConvertTo-Json -Depth 5 -Compress)
+        [System.IO.File]::WriteAllLines($file, [string[]]$keep, $utf8)
+    }
+    catch { Write-Warning "context file not written: $($_.Exception.Message)" }
+}
+
 function Search-RelaxedText
 {
     <#
@@ -282,24 +314,143 @@ function Search-RelaxedText
             Hits    = @($hits | ForEach-Object { [pscustomobject]@{ File = $_.File; Line = $_.Line; Text = $_.Text } })
             Text    = $text
         }
-        if (-not $global:RelaxedITContext) { $global:RelaxedITContext = [System.Collections.Generic.List[object]]::new() }
-        $global:RelaxedITContext.Add($entry)
-        $env:RelaxedIT_Kontext = $text
-        try
-        {
-            $file = Get-RelaxedContextPath
-            $dir = Split-Path -Parent $file
-            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-            $old = @()
-            if (Test-Path -LiteralPath $file) { $old = @([System.IO.File]::ReadAllLines($file, $utf8) | Where-Object { $_ }) }
-            $keep = @($old | Select-Object -Last ($script:MaxContextEntries - 1)) + @($entry | ConvertTo-Json -Depth 5 -Compress)
-            [System.IO.File]::WriteAllLines($file, [string[]]$keep, $utf8)
-        }
-        catch { Write-Warning "context file not written: $($_.Exception.Message)" }
+        Add-RelaxedContext -Entry $entry
     }
 
     if ($AsText) { return $text }
     return $hits
+}
+
+function Find-RelaxedCommand
+{
+    <#
+    .SYNOPSIS
+        Finds PowerShell commands by name, help text (synopsis, description) and parameter names. Default: RelaxedIT modules.
+
+    .DESCRIPTION
+        Get-Command only matches names. Find-RelaxedCommand also reads the help (Get-Help) and the parameters,
+        so "search" finds Search-RelaxedText as well as commands that only mention searching in their help.
+        Ranking: name hit 3, synopsis 2, description or parameter 1. Modules that are installed but not
+        imported are found too (PowerShell module discovery).
+        Like Search-RelaxedText the result is stored in the context (Show-RelaxedContext / RelaxedIT.Explain).
+
+    .EXAMPLE
+        Find-RelaxedCommand search -AsText
+    .EXAMPLE
+        Find-RelaxedCommand                          # all RelaxedIT commands
+    .EXAMPLE
+        Find-RelaxedCommand csv -Module *            # all modules: slower, help is read for every command
+    #>
+    [CmdletBinding()]
+    param (
+        # words to look for (or); empty = list every command of -Module
+        [Parameter(Position = 0)]
+        [string[]]$Pattern = @(),
+
+        # module filter (wildcards); also commands whose name contains "relaxed" are always included
+        [string]$Module = "RelaxedIT*",
+
+        [int]$First = 30,
+
+        [int]$MaxChars = 6000,
+
+        [switch]$AsText,
+
+        [switch]$NoSave
+    )
+
+    $commands = @(Get-Command -CommandType Function, Cmdlet, Alias -ErrorAction SilentlyContinue |
+            Where-Object { $_.ModuleName -like $Module -or $_.Name -like "*relaxed*" } |
+            Sort-Object -Property Name -Unique)
+    if ($Module -ne "*")
+    {
+        # installed but not yet imported RelaxedIT modules
+        $loaded = @{}
+        foreach ($c in $commands) { $loaded[$c.Name] = $true }
+        foreach ($c in @(Get-Command -Module $Module -ErrorAction SilentlyContinue))
+        {
+            if (-not $loaded.ContainsKey($c.Name)) { $commands += $c; $loaded[$c.Name] = $true }
+        }
+    }
+
+    $found = [System.Collections.Generic.List[object]]::new()
+    foreach ($cmd in $commands)
+    {
+        $target = $cmd
+        $aliasOf = ""
+        if ($cmd.CommandType -eq "Alias" -and $cmd.ResolvedCommand) { $target = $cmd.ResolvedCommand; $aliasOf = $target.Name }
+
+        $synopsis = ""
+        $description = ""
+        try
+        {
+            $help = Get-Help -Name $target.Name -ErrorAction Stop
+            $synopsis = (("" + $help.Synopsis) -replace '\s+', " ").Trim()
+            # no comment based help: PowerShell puts the syntax into Synopsis
+            if ($synopsis -like "$($target.Name)*" -and $synopsis -match '\[') { $synopsis = "" }
+            if ($help.Description) { $description = (@($help.Description | ForEach-Object { $_.Text }) -join " ").Trim() }
+        }
+        catch { Write-Verbose "no help for $($target.Name)" }
+        $params = @()
+        if ($target.Parameters) { $params = @($target.Parameters.Keys | Where-Object { [System.Management.Automation.PSCmdlet]::CommonParameters -notcontains $_ -and [System.Management.Automation.PSCmdlet]::OptionalCommonParameters -notcontains $_ }) }
+
+        $score = 0
+        $matchedIn = [System.Collections.Generic.List[string]]::new()
+        if ($Pattern.Count -eq 0) { $score = 1 }
+        foreach ($p in $Pattern)
+        {
+            if ($cmd.Name.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or ($aliasOf -and $aliasOf.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) { $score += 3; $matchedIn.Add("Name") }
+            if ($synopsis.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $score += 2; $matchedIn.Add("Synopsis") }
+            if ($description.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $score += 1; $matchedIn.Add("Description") }
+            if (@($params | Where-Object { $_.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) { $score += 1; $matchedIn.Add("Parameter") }
+        }
+        if ($score -eq 0) { continue }
+
+        $found.Add([pscustomobject]@{
+                PSTypeName = "RelaxedIT.CommandHit"
+                Name       = $cmd.Name
+                AliasOf    = $aliasOf
+                Module     = $cmd.ModuleName
+                Synopsis   = $synopsis
+                Parameters = $params
+                MatchedIn  = @($matchedIn | Select-Object -Unique)
+                Score      = $score
+            })
+    }
+    $total = $found.Count
+    $result = @($found | Sort-Object -Property @{ Expression = { $_.Score }; Descending = $true }, @{ Expression = { $_.Name } } | Select-Object -First $First)
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine(("# Find-RelaxedCommand ""{0}"" | {1} Befehle | Module: {2}" -f ($Pattern -join '", "'), $total, $Module))
+    if ($total -gt $First) { [void]$sb.AppendLine("(nur die ersten $First, mehr mit -First)") }
+    foreach ($r in $result)
+    {
+        $line = "* " + $r.Name
+        if ($r.AliasOf) { $line += " (Alias für $($r.AliasOf))" }
+        if ($r.Module) { $line += " [$($r.Module)]" }
+        if ($r.Synopsis) { $line += ": " + $r.Synopsis }
+        [void]$sb.AppendLine($line)
+        if ($r.Parameters.Count -gt 0) { [void]$sb.AppendLine("    -" + ($r.Parameters -join " -")) }
+    }
+    $text = $sb.ToString()
+    if ($text.Length -gt $MaxChars) { $text = $text.Substring(0, $MaxChars) + "`n... gekürzt bei $MaxChars Zeichen (-MaxChars oder enger suchen)`n" }
+
+    if (-not $NoSave)
+    {
+        Add-RelaxedContext -Entry ([pscustomobject]@{
+                Time    = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                Command = "Find-RelaxedCommand"
+                Pattern = @($Pattern)
+                Source  = "Module $Module"
+                Mode    = "Befehle"
+                Files   = $total
+                Hits    = @($result | ForEach-Object { [pscustomobject]@{ File = $_.Module; Line = 0; Text = $_.Name } })
+                Text    = $text
+            })
+    }
+
+    if ($AsText) { return $text }
+    return $result
 }
 
 function Show-RelaxedContext
@@ -347,7 +498,7 @@ function Show-RelaxedContext
 
     if ($List)
     {
-        return @($entries | ForEach-Object { "{0}  {1} ""{2}""  {3} Dateien, {4} Treffer  ({5})" -f $_.Time, $_.Command, (@($_.Pattern) -join '", "'), $_.Files, @($_.Hits).Count, $_.Source })
+        return @($entries | ForEach-Object { "{0}  {1} ""{2}""  {3} gefunden, {4} Treffer  ({5})" -f $_.Time, $_.Command, (@($_.Pattern) -join '", "'), $_.Files, @($_.Hits).Count, $_.Source })
     }
     return @($entries | Select-Object -Last $Last | ForEach-Object { "[{0}]`n{1}" -f $_.Time, $_.Text })
 }

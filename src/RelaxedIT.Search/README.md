@@ -14,6 +14,9 @@ Search-RelaxedText prusa -AsText                    # brain.md + alles, was verl
 Search-RelaxedText vpn -Brain firma -DeepIndex      # ganzer Ordner der Firma
 Search-RelaxedText "core one", "petg" -Context 5    # mehrere Begriffe (oder), 5 Zeilen Kontext
 RelaxedIT.Explain                                   # letzte Suche nochmal zeigen
+
+Find-RelaxedCommand search -AsText                  # Befehle in Name, Hilfe und Parametern finden
+Find-RelaxedCommand csv -Module *                   # alle Module, dauert länger
 ```
 
 * Datei als Start: folgt `[text](x.md)` und `[[x]]` bis `-Depth` (Default 2). Web-Links werden ignoriert.
@@ -21,6 +24,7 @@ RelaxedIT.Explain                                   # letzte Suche nochmal zeige
 * Ohne Schalter kommen Objekte (Datei, Zeile, Text, Before, After), mit `-AsText` ein kompakter Block, gekappt bei `-MaxChars`.
 * Jede Suche landet in `$global:RelaxedITContext`, `$env:RelaxedIT_Kontext` (letzte Suche als Text, nur diese Session)
   und in `%LOCALAPPDATA%\RelaxedIT\context.jsonl` (letzte 50 Suchen, auch für neue Prozesse). `-NoSave` lässt das weg.
+* Find-RelaxedCommand sucht in Name, Synopsis, Beschreibung und Parametern (Name zählt am meisten). Default sind RelaxedIT*-Module, auch installierte, die noch nicht geladen sind. Landet ebenfalls im Kontext.
 * Nur lesen, kein Index, keine Datenbank.
 
-Geplant: Search-RelaxedCsv, Search-RelaxedJson, Find-RelaxedCommand.
+Geplant: Search-RelaxedCsv, Search-RelaxedJson.
