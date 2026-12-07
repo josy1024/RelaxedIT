@@ -122,18 +122,27 @@ function Start-RelaxedLog
     param (
         [Parameter()]
         [string]$action = "action",
-        [string]$logfilepath = ""
+        [string]$logfilepath = "",
+        # one file per day (e.g. Update.Task_2026-12-07.log) instead of one per start: the hourly task would create ~2000 files in 90 days
+        [switch]$Daily
     )
     if (-not $logfilepath)
     {
         $logfilepath = Join-Path (Get-RelaxedITLogDir) "default.log"
     }
-    $scriptName = ""
-    if ($MyInvocation.ScriptName)
+    if ($Daily)
     {
-        $scriptName = [System.IO.Path]::GetFileNameWithoutExtension($MyInvocation.ScriptName)
+        $logname = "$action" + "_" + [datetime]::UtcNow.ToString("yyyy-MM-dd") + ".log"
     }
-    $logname = "$action" + $scriptName + (Get-LogDateFileString) + ".log"
+    else
+    {
+        $scriptName = ""
+        if ($MyInvocation.ScriptName)
+        {
+            $scriptName = [System.IO.Path]::GetFileNameWithoutExtension($MyInvocation.ScriptName)
+        }
+        $logname = "$action" + $scriptName + (Get-LogDateFileString) + ".log"
+    }
 
     $logfilepath = $logfilepath -replace "default\.log", $logname
     Set-EnvVar -name "relaxedlog" -value $logfilepath
@@ -178,11 +187,13 @@ function Remove-RelaxedITOldLogs
     <#
     .SYNOPSIS
         Deletes *.log files older than -Days (default 90) from the RelaxedIT log folder.
+        bootstrap_*.log is excluded: bootstrap.ps1 keeps its monthly files ~400 days and cleans them up itself.
     #>
     [CmdletBinding()]
     param (
         [int]$Days = 90,
-        [string]$Path = ""
+        [string]$Path = "",
+        [string[]]$Exclude = @("bootstrap_*.log")
     )
     if (-not $Path)
     {
@@ -193,7 +204,10 @@ function Remove-RelaxedITOldLogs
         return 0
     }
     $limit = (Get-Date).AddDays(-$Days)
-    $old = @(Get-ChildItem -Path $Path -Filter "*.log" -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $limit })
+    $old = @(Get-ChildItem -Path $Path -Filter "*.log" -File -ErrorAction SilentlyContinue | Where-Object {
+            $name = $_.Name
+            $_.LastWriteTime -lt $limit -and -not ($Exclude | Where-Object { $name -like $_ })
+        })
     foreach ($file in $old)
     {
         Remove-Item -Path $file.FullName -Force -ErrorAction SilentlyContinue
@@ -248,7 +262,13 @@ function Write-RelaxedIT
         {
             $logfilepath = Join-Path (Get-RelaxedITLogDir) "default.log"
         }
-        $psscript = $MyInvocation.MyCommand.Name + "_" + (Get-LogDateFileString) + ".log"
+        # name the file after the calling script/module, not after this function ("Write-RelaxedIT_...log" said nothing)
+        $caller = "RelaxedIT"
+        if ($MyInvocation.ScriptName)
+        {
+            $caller = [System.IO.Path]::GetFileNameWithoutExtension($MyInvocation.ScriptName)
+        }
+        $psscript = $caller + "_" + (Get-LogDateFileString) + ".log"
         $logfilepath = $logfilepath -replace "default\.log", $psscript
         Set-EnvVar -name "relaxedlog" -value $logfilepath
     }
@@ -268,7 +288,8 @@ function Write-RelaxedIT
         # Logtext in die Datei schreiben
         try
         {
-            Add-Content -Path $logfilepath -Value ("" + (Get-LogDateString) + " " + $logtext)
+            # -ErrorAction Stop: otherwise a locked/unwritable file never reaches the catch and the line is lost silently
+            Add-Content -Path $logfilepath -Value ("" + (Get-LogDateString) + " " + $logtext) -ErrorAction Stop
         }
         catch
         {

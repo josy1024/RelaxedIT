@@ -1,15 +1,28 @@
-﻿function Import-RelaxedITAzLogAssembly
+﻿$script:RelaxedITRoot = if ($env:ProgramData) { Join-Path $env:ProgramData "RelaxedIT" } else { Join-Path ([System.IO.Path]::GetTempPath()) "RelaxedIT" }
+$script:AzLogPackageRoot = Join-Path $script:RelaxedITRoot "packages"
+$script:AzLogConfig = Join-Path $script:RelaxedITRoot "azlog.json"
+# Azure Table: one string property may hold at most 64 KB (32 K UTF-16 chars)
+$script:AzLogMaxChars = 30000
+
+function Import-RelaxedITAzLogAssembly
 {
+    <#
+    .SYNOPSIS
+        Loads Azure.Data.Tables from C:\ProgramData\RelaxedIT\packages. Only loads, never installs:
+        installing (network, choco, admin rights) is the job of Install-RelaxedITAzLogPackage / the resources step.
+    #>
     [CmdletBinding()]
     param (
-        [string]$PackageRoot = "C:\ProgramData\RelaxedIT\packages"
+        [string]$PackageRoot = $script:AzLogPackageRoot,
+        [switch]$Quiet
     )
 
     if (-not (Test-Path -Path $PackageRoot))
     {
-        Write-RelaxedIT -logtext "[WRN] RelaxedIT.AzLog: Package root path '$PackageRoot' does not exist. Run Install-RelaxedITAzLogPackage to install dependencies.... " -ForegroundColor Yellow
-        Install-RelaxedITAzLogPackage
-
+        if (-not $Quiet)
+        {
+            Write-RelaxedIT -logtext "[WRN] RelaxedIT.AzLog: package folder ""$PackageRoot"" missing. Run Install-RelaxedITAzLogPackage (as admin)." -ForegroundColor Yellow
+        }
         return $false
     }
 
@@ -36,7 +49,7 @@
     }
 
     # Explicitly check primary assembly requested path
-    $primaryPath = "C:\ProgramData\RelaxedIT\packages\Azure.Data.Tables\lib\net8.0\Azure.Data.Tables.dll"
+    $primaryPath = Join-Path $PackageRoot "Azure.Data.Tables\lib\net8.0\Azure.Data.Tables.dll"
     if (Test-Path -Path $primaryPath)
     {
         Add-Type -Path $primaryPath -ErrorAction SilentlyContinue
@@ -56,19 +69,35 @@
     return ([System.Type]::GetType("Azure.Data.Tables.TableClient, Azure.Data.Tables") -ne $null)
 }
 
-# Pre-load assembly when module is loaded
-$null = Import-RelaxedITAzLogAssembly
+function Limit-RelaxedITAzLogText
+{
+    <#
+    .SYNOPSIS
+        Cuts a string to what one Azure Table property can hold, marks the cut.
+    #>
+    param ([string]$Text, [int]$Max = $script:AzLogMaxChars)
+    if ($null -eq $Text -or $Text.Length -le $Max) { return $Text }
+    return $Text.Substring(0, $Max - 20) + " ...[cut " + $Text.Length + "]"
+}
+
+# Pre-load assembly when module is loaded (quiet: no install, no warning for normal users)
+$null = Import-RelaxedITAzLogAssembly -Quiet
 
 function Send-RelaxedITAzLogPing
 {
     [CmdletBinding()]
     param (
         [int]$interval = 300,
-        [string]$config = "C:\ProgramData\RelaxedIT\azlog.json",
+        [string]$config = $script:AzLogConfig,
         [string]$action = "",
         [string]$sasToken = "# initial",
-        [string]$accountKey = ""
+        [string]$accountKey = "",
+        # extra columns, e.g. patch counters from RelaxedIT.Update.Task (patchOk, patchFailed, ...)
+        [hashtable]$Details = @{},
+        # heartbeat only: no Windows Update scan, no package list (used for the hourly "Skip"); default for action Skip
+        [switch]$Light
     )
+    if ($action -eq "Skip") { $Light = $true }
 
     if (!(Test-Path -Path $config))
     {
@@ -135,10 +164,15 @@ function Send-RelaxedITAzLogPing
         return
     }
 
+    if ($hasKey)
+    {
+        Write-RelaxedIT -logtext "[WRN] RelaxedIT.AzLog: storage account KEY on this client = full access to every table of ""$storageAccountName"". Switch to a table SAS (RelaxedIT.AzLog.AddToken) and remove accountKey from ""$config""." -ForegroundColor Yellow
+    }
+
     # Ensure Azure.Data.Tables assembly is loaded
     if (-not (Import-RelaxedITAzLogAssembly))
     {
-        Write-RelaxedIT -logtext "[ERR] RelaxedIT.AzLog.Run: Azure.Data.Tables.dll could not be loaded from C:\ProgramData\RelaxedIT\packages. Run Install-RelaxedITAzLogPackage." -ForegroundColor Red
+        Write-RelaxedIT -logtext "[ERR] RelaxedIT.AzLog.Run: Azure.Data.Tables.dll could not be loaded from ""$($script:AzLogPackageRoot)"". Run Install-RelaxedITAzLogPackage." -ForegroundColor Red
         return
     }
 
@@ -165,16 +199,16 @@ function Send-RelaxedITAzLogPing
         Measure-Object -Property Capacity -Sum
         $ramGB = if ($ram_info.Sum) { [math]::round($ram_info.Sum / 1GB, 2) } else { 0 }
 
-        # Optional driver updates check
-        $pendingdrivers = ""
+        # Optional driver updates check (slow: Windows Update scan) - not for the hourly heartbeat
+        $pendingdrivers = $null
         try
         {
-            if (Get-Command Get-WindowsUpdate -ErrorAction SilentlyContinue)
+            if (-not $Light -and (Get-Command Get-WindowsUpdate -ErrorAction SilentlyContinue))
             {
                 $drivers = Get-WindowsUpdate -Category "Drivers" -ErrorAction SilentlyContinue
                 if ($drivers)
                 {
-                    $pendingdrivers = ($drivers.Title | Sort-Object -Unique) -join "; "
+                    $pendingdrivers = Limit-RelaxedITAzLogText -Text (($drivers.Title | Sort-Object -Unique) -join "; ")
                 }
             }
         }
@@ -184,9 +218,9 @@ function Send-RelaxedITAzLogPing
         $outdated = $null
         try
         {
-            if (Get-Command RelaxedIT.3rdParty.chocolist -ErrorAction SilentlyContinue)
+            if (-not $Light -and (Get-Command RelaxedIT.3rdParty.chocolist -ErrorAction SilentlyContinue))
             {
-                $outdated = RelaxedIT.3rdParty.chocolist -ErrorAction SilentlyContinue
+                $outdated = Limit-RelaxedITAzLogText -Text ([string](RelaxedIT.3rdParty.chocolist -ErrorAction SilentlyContinue))
             }
         }
         catch {}
@@ -258,6 +292,16 @@ function Send-RelaxedITAzLogPing
             Timestamp          = [DateTimeOffset]::UtcNow
         }
 
+        foreach ($d in $Details.GetEnumerator())
+        {
+            if ($null -ne $d.Value -and -not $entityData.ContainsKey($d.Key))
+            {
+                $val = $d.Value
+                if ($val -is [string]) { $val = Limit-RelaxedITAzLogText -Text $val }
+                $entityData[$d.Key] = $val
+            }
+        }
+
         $cleanEntityData = @{}
         foreach ($entry in $entityData.GetEnumerator())
         {
@@ -294,14 +338,36 @@ function Send-RelaxedITAzLogPing
     }
 }
 
+function Protect-RelaxedITAzLogConfig
+{
+    <#
+    .SYNOPSIS
+        azlog.json holds the SAS token: readable for SYSTEM + Administrators only (the folder gives Users read).
+        The SYSTEM task re-applies this every hour (Set-RelaxedITRootAcl), this is for right after writing it.
+    #>
+    param ([string]$Path = $script:AzLogConfig)
+    if (-not (Test-Path -Path $Path)) { return }
+    if (-not ($PSVersionTable.PSVersion.Major -le 5 -or $IsWindows)) { return }
+    $out = & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" /C /Q 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-RelaxedIT -logtext "[WRN] icacls ""$Path"" rc $LASTEXITCODE : $out" -ForegroundColor Yellow }
+}
+
 function Install-RelaxedITAzLogPackage
 {
     [CmdletBinding()]
     param (
-        [string]$PackageDestination = "C:\ProgramData\RelaxedIT\packages"
+        [string]$PackageDestination = $script:AzLogPackageRoot
     )
 
-    Test-AndCreatePath -Path $PackageDestination
+    try
+    {
+        if (-not (Test-Path -Path $PackageDestination)) { New-Item -ItemType Directory -Path $PackageDestination -Force -ErrorAction Stop | Out-Null }
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[ERR] Install-RelaxedITAzLogPackage: cannot create ""$PackageDestination"" (run as admin): $($_.Exception.Message)" -ForegroundColor Red
+        return
+    }
 
     if (Get-Command choco -ErrorAction SilentlyContinue)
     {
@@ -322,9 +388,16 @@ function Install-RelaxedITAzLogPackage
 
 function Add-RelaxedITAzLogToken
 {
+    <#
+    .SYNOPSIS
+        Creates a table-only SAS (add + update, no read/delete) with the Azure CLI on an admin PC and saves it to azlog.json.
+    .DESCRIPTION
+        The storage account key is only used here to sign the SAS and is never written to the client.
+        -accountKey still stores a key (legacy), but the ping warns about it on every run.
+    #>
     [CmdletBinding()]
     param(
-        [string]$config = "C:\ProgramData\RelaxedIT\azlog.json",
+        [string]$config = $script:AzLogConfig,
         [int]$years = 5,
         [string]$accountKey = ""
     )
@@ -363,7 +436,8 @@ function Add-RelaxedITAzLogToken
     {
         $configobj | Add-Member -NotePropertyName "accountKey" -NotePropertyValue $accountKey -Force
         $configobj | ConvertTo-Json | Set-Content -Path $config -Encoding utf8BOM
-        Write-RelaxedIT -logtext "Account key saved to $config" -ForegroundColor Green
+        Protect-RelaxedITAzLogConfig -Path $config
+        Write-RelaxedIT -logtext "[WRN] Account key saved to $config - full storage access on this client. Prefer a table SAS." -ForegroundColor Yellow
         return $accountKey
     }
 
@@ -376,35 +450,33 @@ function Add-RelaxedITAzLogToken
         return
     }
 
-    # Try table-level SAS first (requires az extension / permissions)
+    # Table-level SAS, permissions "au" = add + update (upsert). No read, no delete, no other tables.
+    # (the old fallback was an ACCOUNT SAS with rwdlacup = full access to all tables of all clients - removed)
+    # The table must exist (a table SAS cannot create it): az storage table create --name <table> --account-name <account>
     $sas = $null
     try
     {
-        $sas = & az storage table generate-sas --name $tableName --account-name $storageAccountName --expiry $expiry --permissions rau --https-only --auth-mode login -o tsv 2>$null
+        $signKey = & az storage account keys list --account-name $storageAccountName --query "[0].value" -o tsv 2>$null
+        if ($signKey)
+        {
+            $sas = & az storage table generate-sas --name $tableName --account-name $storageAccountName --account-key $signKey --expiry $expiry --permissions au --https-only -o tsv 2>$null
+        }
     }
     catch {}
 
     if (-not $sas -or $sas -eq "")
     {
-        try
-        {
-            # Fallback to account-level SAS for table service
-            $sas = & az storage account generate-sas --account-name $storageAccountName --expiry $expiry --permissions rwdlacup --services t --resource-types sco --https-only -o tsv 2>$null
-        }
-        catch {}
-    }
-
-    if (-not $sas -or $sas -eq "")
-    {
-        Write-RelaxedIT -logtext "[ERR] Could not generate SAS via Azure CLI. Ensure 'az login' and proper RBAC or provide SAS/accountKey manually." -ForegroundColor Red
+        Write-RelaxedIT -logtext "[ERR] Could not generate a table SAS via Azure CLI. Needs 'az login' with permission to list the storage account keys (only used to sign, not stored)." -ForegroundColor Red
         return
     }
+    $sas = "$sas".Trim()
 
     if ($sas.StartsWith("?")) { $sas = $sas.Substring(1) }
 
     $configobj.sasToken = $sas
     $configobj | ConvertTo-Json | Set-Content -Path $config -Encoding utf8BOM
 
+    Protect-RelaxedITAzLogConfig -Path $config
     Write-RelaxedIT -logtext "SAS token generated and saved to $config" -ForegroundColor Green
     return $sas
 }
@@ -415,4 +487,4 @@ Set-Alias -Name 'RelaxedIT.AzLog.AddToken' -Value 'Add-RelaxedITAzLogToken'
 Set-Alias -Name 'RelaxedIT.AzLog.InstalRequiredPackages' -Value 'Install-RelaxedITAzLogPackage'
 Set-Alias -Name 'RelaxedIT.AzLog.InstallRequiredPackages' -Value 'Install-RelaxedITAzLogPackage'
 
-Export-ModuleMember -Function 'Send-RelaxedITAzLogPing', 'Add-RelaxedITAzLogToken', 'Install-RelaxedITAzLogPackage', 'Import-RelaxedITAzLogAssembly' -Alias 'RelaxedIT.AzLog.Run.Ping', 'RelaxedIT.AzLog.AddToken', 'RelaxedIT.AzLog.InstalRequiredPackages', 'RelaxedIT.AzLog.InstallRequiredPackages'
+Export-ModuleMember -Function 'Send-RelaxedITAzLogPing', 'Add-RelaxedITAzLogToken', 'Install-RelaxedITAzLogPackage', 'Import-RelaxedITAzLogAssembly', 'Limit-RelaxedITAzLogText', 'Protect-RelaxedITAzLogConfig' -Alias 'RelaxedIT.AzLog.Run.Ping', 'RelaxedIT.AzLog.AddToken', 'RelaxedIT.AzLog.InstalRequiredPackages', 'RelaxedIT.AzLog.InstallRequiredPackages'

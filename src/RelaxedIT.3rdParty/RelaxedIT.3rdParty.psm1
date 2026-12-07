@@ -9,6 +9,11 @@ $script:RelaxedITRoot = if ($env:ProgramData) { Join-Path $env:ProgramData "Rela
 $script:DataDir = Join-Path $script:RelaxedITRoot "3rdParty"
 $script:NotifyTaskName = "RelaxedIT Notify"
 $script:NotifyTaskPath = "\RelaxedIT\"
+# bump when the notify task definition changes: Repair-RelaxedIT3rdParty re-registers tasks with an older tag
+$script:NotifyTaskTag = "[notify-v2]"
+# failed upgrades: after this many failures in a row only one try per -FailRetryHours (broken package, not a busy app)
+$script:FailDeferAfter = 5
+$script:FailRetryHours = 24
 
 # winget return codes, see https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md
 $script:WingetBusyCodes = @(-1978334975, -1978334973, -1978334959)      # INSTALL_PACKAGE_IN_USE, INSTALL_FILE_IN_USE, INSTALL_PACKAGE_IN_USE_BY_APPLICATION
@@ -288,9 +293,35 @@ function Invoke-RelaxedITWinget
     }
 }
 
+function Get-RelaxedITTailText
+{
+    <#
+    .SYNOPSIS
+        Last -Count non empty output lines as one string, for the log when a tool failed.
+    #>
+    param ([string[]]$Lines, [int]$Count = 15)
+    $clean = @($Lines | ForEach-Object { ("$_" -split "`r")[-1].TrimEnd() } | Where-Object { $_ -and $_ -notmatch '^[\s\-\\|/]+$' })
+    return (($clean | Select-Object -Last $Count) -join " | ")
+}
+
+function Test-RelaxedITWingetListExitCode
+{
+    <#
+    .SYNOPSIS
+        $true when the exit code of "winget upgrade" / "winget list" (listing, not installing) means the list is complete.
+    #>
+    param ([int]$ExitCode)
+    return ($ExitCode -eq 0 -or $script:WingetNoUpdateCodes -contains $ExitCode)
+}
+
 function Get-RelaxedITWingetOutdated
 {
     $r = Invoke-RelaxedITWinget -Arguments @("upgrade", "--accept-source-agreements", "--disable-interactivity")
+    if (-not (Test-RelaxedITWingetListExitCode -ExitCode $r.ExitCode))
+    {
+        # e.g. offline or broken source: an empty table here must NOT mean "everything up to date"
+        throw ("winget upgrade (list) exit code $($r.ExitCode): " + (Get-RelaxedITTailText -Lines $r.Lines -Count 5))
+    }
     $rows = ConvertFrom-RelaxedITWingetTable -Lines $r.Lines
     $result = foreach ($row in $rows)
     {
@@ -369,6 +400,10 @@ function Update-RelaxedIT3rdPartyPending
     <#
     .SYNOPSIS
         Updates the pending list (apps waiting for an update) with the result of one try.
+    .DESCRIPTION
+        busy   = app was open -> busyCount, escalates to popup/voice (the user can fix it by closing the app)
+        failed = installer failed -> failCount only, never escalates to the user (closing apps would not help),
+                 shows up in state.warnings / the Azure ping instead
     #>
     param (
         [System.Collections.IList]$Pending,
@@ -385,24 +420,68 @@ function Update-RelaxedIT3rdPartyPending
         if ($entry) { $Pending.Remove($entry) | Out-Null }
         return
     }
-    if ($Result -eq "pinned") { return }
+    if ($Result -in @("pinned", "deferred")) { return }
 
     if (-not $entry)
     {
         $entry = [pscustomobject]@{
             engine = $Item.Engine; id = $Item.Id; name = $Item.Name
             current = $Item.Current; available = $Item.Available
-            busyCount = 0; firstBusy = $Now.ToString("o"); lastTry = $null; lastResult = $null
+            busyCount = 0; firstBusy = $null; failCount = 0; lastTry = $null; lastResult = $null
             process = @(); level = 0
         }
         $Pending.Add($entry) | Out-Null
     }
-    $entry.busyCount = [int]$entry.busyCount + 1
+    # entries from state.json written by older versions have no failCount, and counted failures as busy:
+    # on the first failure after the update start that entry clean, so a broken package stops nagging the user
+    if (-not $entry.PSObject.Properties["failCount"])
+    {
+        $entry | Add-Member -NotePropertyName failCount -NotePropertyValue 0 -Force
+        if ($Result -ne "busy") { $entry.busyCount = 0; $entry.firstBusy = $null }
+    }
+
+    if ($Result -eq "busy")
+    {
+        $entry.busyCount = [int]$entry.busyCount + 1
+        if (-not $entry.firstBusy) { $entry.firstBusy = $Now.ToString("o") }
+        $entry.failCount = 0
+    }
+    else
+    {
+        $entry.failCount = [int]$entry.failCount + 1
+    }
     $entry.lastTry = $Now.ToString("o")
     $entry.lastResult = $Result
     $entry.available = $Item.Available
     $entry.process = @($Process)
-    $entry.level = Get-RelaxedIT3rdPartyEscalationLevel -BusyCount $entry.busyCount -FirstBusy $entry.firstBusy -Now $Now
+    if ($Result -eq "busy")
+    {
+        $entry.level = Get-RelaxedIT3rdPartyEscalationLevel -BusyCount $entry.busyCount -FirstBusy $entry.firstBusy -Now $Now
+    }
+    else
+    {
+        # the app was closed this time and the installer still failed: asking the user to close it would not help
+        $entry.level = 0
+    }
+}
+
+function Test-RelaxedIT3rdPartyDeferred
+{
+    <#
+    .SYNOPSIS
+        $true when a pending entry failed -After times in a row and was tried less than -RetryHours ago:
+        a broken package is then only tried once a day instead of every run.
+    #>
+    param (
+        $Entry,
+        [datetime]$Now = (Get-Date),
+        [int]$After = $script:FailDeferAfter,
+        [int]$RetryHours = $script:FailRetryHours
+    )
+    if (-not $Entry -or -not $Entry.PSObject.Properties["failCount"]) { return $false }
+    if ([int]$Entry.failCount -lt $After) { return $false }
+    $last = ConvertTo-RelaxedITDate $Entry.lastTry
+    return ($last -and ($Now - $last).TotalHours -lt $RetryHours)
 }
 
 function Get-RelaxedIT3rdPartyPingPong
@@ -515,9 +594,15 @@ function Export-RelaxedIT3rdPartyInventory
     {
         $items.Add([pscustomobject]@{ Name = $c.Id; Id = $c.Id; Version = $c.Version; Available = ""; Source = "choco" })
     }
+    $wingetOk = $false
     try
     {
         $r = Invoke-RelaxedITWinget -Arguments @("list", "--accept-source-agreements", "--disable-interactivity")
+        if (-not (Test-RelaxedITWingetListExitCode -ExitCode $r.ExitCode))
+        {
+            throw ("winget list exit code $($r.ExitCode): " + (Get-RelaxedITTailText -Lines $r.Lines -Count 5))
+        }
+        $wingetOk = $true
         foreach ($row in (ConvertFrom-RelaxedITWingetTable -Lines $r.Lines))
         {
             $source = if ($row.Source) { $row.Source } else { "local" }
@@ -529,7 +614,8 @@ function Export-RelaxedIT3rdPartyInventory
         Write-RelaxedIT -logtext "[WRN] inventory: winget list failed: $($_.Exception.Message)"
     }
 
-    $inventory = [pscustomobject]@{ computer = $env:COMPUTERNAME; updated = (Get-Date).ToString("o"); count = $items.Count; software = $items.ToArray() }
+    # complete = $false: winget part missing, the list only shows choco packages
+    $inventory = [pscustomobject]@{ computer = $env:COMPUTERNAME; updated = (Get-Date).ToString("o"); complete = $wingetOk; count = $items.Count; software = $items.ToArray() }
     Write-RelaxedITJsonFile -InputObject $inventory -Path (Join-Path $Dir "inventory.json") -Depth 4
     $items | Export-Csv -Path (Join-Path $Dir "inventory.csv") -NoTypeInformation -Encoding UTF8
     return $items.Count
@@ -629,7 +715,10 @@ function Invoke-RelaxedIT3rdPartyUninstall
         if ($program.id -and $choco)
         {
             Write-RelaxedIT "[Uninstalling]: ""$($program.id)"""
-            & $choco uninstall -y $program.id --no-progress | Out-Null
+            $out = & $choco uninstall -y $program.id --no-progress 2>&1
+            $rc = $LASTEXITCODE
+            if ($rc -eq 0) { Write-RelaxedIT "[OK] uninstalled ""$($program.id)""" }
+            else { Write-RelaxedIT "[WRN] choco uninstall ""$($program.id)"" exit $rc : $(Get-RelaxedITTailText -Lines $out -Count 10)" }
         }
     }
 }
@@ -736,10 +825,17 @@ function RelaxedIT.3rdParty.Update
         $processes = @()
         if ($app) { $processes = @($app.process) }
         $exitCode = ""
+        $known = $null
+        foreach ($p in $pending) { if ($p.engine -eq $item.Engine -and $p.id -eq $item.Id) { $known = $p; break } }
 
         if ($item.Pinned)
         {
             $result = "pinned"
+        }
+        elseif (-not ($OnlyRequested -and $requested -contains $item.Id) -and (Test-RelaxedIT3rdPartyDeferred -Entry $known -Now $now))
+        {
+            $result = "deferred"
+            Write-RelaxedIT "[DEFER] ""$($item.Id)"" failed $($known.failCount)x in a row - next try $($script:FailRetryHours) h after the last one"
         }
         elseif ($processes.Count -gt 0 -and (Get-Process -Name $processes -ErrorAction SilentlyContinue))
         {
@@ -753,7 +849,7 @@ function RelaxedIT.3rdParty.Update
             {
                 $chocoArgs = @("upgrade", $item.Id, "-y", "--no-progress")
                 if ($app -and $app.params) { $chocoArgs += @("--params", $app.params) }
-                & $choco @chocoArgs | Out-Null
+                $toolOut = @(& $choco @chocoArgs 2>&1 | ForEach-Object { "$_" })
                 $exitCode = $LASTEXITCODE
             }
             else
@@ -761,9 +857,16 @@ function RelaxedIT.3rdParty.Update
                 $r = Invoke-RelaxedITWinget -Arguments @("upgrade", "--id", $item.Id, "--exact", "--silent",
                     "--accept-source-agreements", "--accept-package-agreements", "--disable-interactivity")
                 $exitCode = $r.ExitCode
+                $toolOut = $r.Lines
             }
             $result = Get-RelaxedITUpgradeResult -Engine $item.Engine -ExitCode $exitCode
             Write-RelaxedIT "[$($result.ToUpper())] ""$($item.Id)"" (exit $exitCode)"
+            if ($result -eq "failed")
+            {
+                # why it failed, right in our log (choco keeps the full story in its own log)
+                Write-RelaxedIT "[ERR] $($item.Engine) output ""$($item.Id)"": $(Get-RelaxedITTailText -Lines $toolOut -Count 15)"
+                if ($item.Engine -eq "choco") { Write-RelaxedIT "[INF] full choco log: ""$(Join-Path $env:ProgramData 'chocolatey\logs\chocolatey.log')""" }
+            }
         }
 
         if ($result -eq "reboot") { $rebootNeeded = $true }
@@ -794,6 +897,13 @@ function RelaxedIT.3rdParty.Update
     # --- history + ping pong
     $allHistory = Add-RelaxedIT3rdPartyHistory -Rows $history.ToArray() -Path (Join-Path $DataDir "history.csv")
     $warnings = @()
+    foreach ($p in @($pending))
+    {
+        if ($p.PSObject.Properties["failCount"] -and [int]$p.failCount -ge 3)
+        {
+            $warnings += "failed: $($p.id) failed $($p.failCount)x in a row (broken package? see log / history.csv)"
+        }
+    }
     foreach ($id in (Get-RelaxedIT3rdPartyPingPong -History $allHistory -Now $now))
     {
         $warnings += "pingpong: $id updated 3+ times in 3 days (two engines? add it to excludeWinget)"
@@ -809,10 +919,11 @@ function RelaxedIT.3rdParty.Update
         time = $now.ToString("o"); onlyRequested = [bool]$OnlyRequested
         outdated = $outdated.Count; ok = @($history | Where-Object { $_.Result -eq "ok" }).Count
         busy = @($history | Where-Object { $_.Result -eq "busy" }).Count; failed = @($history | Where-Object { $_.Result -eq "failed" }).Count
+        deferred = @($history | Where-Object { $_.Result -eq "deferred" }).Count
         engines = "$enginesOk/$enginesTried"
     }
     Write-RelaxedITJsonFile -InputObject $state -Path $statePath
-    @($pending) | Select-Object engine, id, name, current, available, busyCount, firstBusy, lastTry, lastResult, level |
+    @($pending) | Select-Object engine, id, name, current, available, busyCount, firstBusy, failCount, lastTry, lastResult, level |
         Export-Csv -Path (Join-Path $DataDir "status.csv") -NoTypeInformation -Encoding UTF8
 
     # --- inventory (full runs only)
@@ -988,6 +1099,51 @@ function RelaxedIT.3rdParty.Notify
     }
 }
 
+function Get-RelaxedIT3rdPartyNotifyCommand
+{
+    <#
+    .SYNOPSIS
+        Command the notify task runs in Windows PowerShell 5.1.
+    .DESCRIPTION
+        5.1 does not search Program Files\PowerShell\Modules, where the pwsh self update installs RelaxedIT.3rdParty
+        (and, after the cleanup of old versions, also RelaxedIT). So the newest version of each module is imported by
+        path from both machine wide roots. Without any module it writes one line to %TEMP%\RelaxedIT\notify-error.log.
+    #>
+    return @'
+$ErrorActionPreference = 'Stop'
+$roots = @((Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'), (Join-Path $env:ProgramFiles 'PowerShell\Modules'))
+function Import-RelaxedITNewest([string]$Name)
+{
+    $best = $null; $bestVer = $null
+    foreach ($r in $roots)
+    {
+        foreach ($d in @(Get-ChildItem -Path (Join-Path $r $Name) -Directory -ErrorAction SilentlyContinue))
+        {
+            $v = $null
+            if ([version]::TryParse($d.Name, [ref]$v) -and (Test-Path (Join-Path $d.FullName "$Name.psd1")) -and ($null -eq $bestVer -or $v -gt $bestVer))
+            {
+                $best = Join-Path $d.FullName "$Name.psd1"; $bestVer = $v
+            }
+        }
+    }
+    if ($best) { Import-Module $best -Force } else { Import-Module $Name -Force }
+}
+try
+{
+    Import-RelaxedITNewest 'RelaxedIT'
+    Import-RelaxedITNewest 'RelaxedIT.3rdParty'
+}
+catch
+{
+    $dir = Join-Path $env:TEMP 'RelaxedIT'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Add-Content -Path (Join-Path $dir 'notify-error.log') -Value ((Get-Date).ToString('o') + ' [ERR] notify: modules not loadable: ' + $_.Exception.Message)
+    exit 1
+}
+RelaxedIT.3rdParty.Notify
+'@
+}
+
 function Register-RelaxedIT3rdPartyNotifyTask
 {
     <#
@@ -995,15 +1151,16 @@ function Register-RelaxedIT3rdPartyNotifyTask
         User task for all members of "Users" at logon, Windows PowerShell 5.1, hidden, resident loop.
     #>
     $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-RelaxedIT3rdPartyNotifyCommand)))
     $action = New-ScheduledTaskAction -Execute $powershell `
-        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"Import-Module RelaxedIT.3rdParty; RelaxedIT.3rdParty.Notify`""
+        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encoded"
     $trigger = New-ScheduledTaskTrigger -AtLogOn -RandomDelay (New-TimeSpan -Minutes 5)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 10)
     $principal = New-ScheduledTaskPrincipal -GroupId "S-1-5-32-545" -RunLevel Limited
     try
     {
-        Register-ScheduledTask -TaskName $script:NotifyTaskName -TaskPath $script:NotifyTaskPath -Description "RelaxedIT: update reminders for the logged on user" `
+        Register-ScheduledTask -TaskName $script:NotifyTaskName -TaskPath $script:NotifyTaskPath -Description "RelaxedIT: update reminders for the logged on user $($script:NotifyTaskTag)" `
             -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
         Write-RelaxedIT -logtext "[INF] notify task registered."
         return $true
@@ -1017,8 +1174,10 @@ function Register-RelaxedIT3rdPartyNotifyTask
 
 function Test-RelaxedIT3rdPartyNotifyTask
 {
+    # the tag in the description says which task definition is installed; an older one (e.g. "Import-Module" by name,
+    # which fails in Windows PowerShell 5.1) counts as broken and gets re-registered by Repair-RelaxedIT3rdParty
     $t = Get-ScheduledTask -TaskName $script:NotifyTaskName -TaskPath $script:NotifyTaskPath -ErrorAction SilentlyContinue
-    return [bool]($t -and $t.State -ne "Disabled" -and ($t.Actions | Where-Object { $_.Arguments -match "RelaxedIT.3rdParty.Notify" }))
+    return [bool]($t -and $t.State -ne "Disabled" -and "$($t.Description)".Contains($script:NotifyTaskTag))
 }
 
 function Repair-RelaxedIT3rdParty
@@ -1061,16 +1220,23 @@ function RelaxedIT.3rdParty.WindowsDrivers {
     )
 
 
-    # Modul importieren
-    Import-Module PSWindowsUpdate
+    # throws when PSWindowsUpdate is missing -> child exit code 1 -> visible in the task log
+    Import-Module PSWindowsUpdate -ErrorAction Stop
 
-    # Alle verfügbaren Updates anzeigen
-    $drivers = Get-WindowsUpdate -Category $category
-    $lastdriverupdate = ($drivers.Title | Sort-Object -Unique) -join "; "
+    $drivers = @(Get-WindowsUpdate -Category $category)
+    if ($drivers.Count -eq 0)
+    {
+        Write-RelaxedIT "[INF] driver updates: nothing available"
+        return
+    }
+    Write-RelaxedIT "[INF] driver updates available ($($drivers.Count)): $(($drivers.Title | Sort-Object -Unique) -join '; ')"
 
-    # Alle Updates automatisch installieren und ggf. neu starten
-    Install-WindowsUpdate -AcceptAll -IgnoreReboot -Category $category
-
-
+    # install, never reboot (reboot is escalated to the user via state.json)
+    $results = @(Install-WindowsUpdate -AcceptAll -IgnoreReboot -Category $category)
+    foreach ($r in $results)
+    {
+        Write-RelaxedIT "[DRIVER] $($r.Result) ""$($r.Title)"""
+    }
+    Write-RelaxedIT "[DONE] driver updates: $($results.Count) result(s)"
 }
 

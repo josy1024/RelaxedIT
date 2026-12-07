@@ -148,10 +148,13 @@ function Invoke-RelaxedITStep
     }
     catch
     {
+        # counted, so RelaxedIT.Update.Task can report "finished with errors" (exit code) instead of always 0
+        $script:RelaxedITStepErrors++
         Write-RelaxedIT -logtext "[ERR] step ""$Name"": $($_.Exception.Message)" -ForegroundColor Red
         Write-RelaxedIT -logtext ("" + $_.ScriptStackTrace) -ForegroundColor Red
     }
 }
+$script:RelaxedITStepErrors = 0
 
 function Invoke-RelaxedITChildProcess
 {
@@ -282,6 +285,49 @@ function Get-RelaxedITInstalledModuleVersion
         }
     }
     return @($found | Sort-Object -Property Version -Descending)
+}
+
+function Get-RelaxedITModuleManifest
+{
+    <#
+    .SYNOPSIS
+        Full path of the newest installed <Name>.psd1 in both machine wide roots, $null if none.
+    .DESCRIPTION
+        Windows PowerShell 5.1 does not search Program Files\PowerShell\Modules, where the pwsh self update installs.
+        Importing by path works in both editions, so 5.1 code (installer, smoke test, notify task) uses this.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string[]]$Root = (Get-RelaxedITModuleRoot)
+    )
+    foreach ($v in (Get-RelaxedITInstalledModuleVersion -Name $Name -Root $Root))
+    {
+        $psd1 = Join-Path $v.Path "$Name.psd1"
+        if (Test-Path -Path $psd1) { return $psd1 }
+    }
+    return $null
+}
+
+function Import-RelaxedITModuleNewest
+{
+    <#
+    .SYNOPSIS
+        Imports the newest installed version of a RelaxedIT module from either root (by path), falls back to the
+        normal module search. Throws when the module cannot be loaded.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if (Get-Module -Name $Name) { return }
+    $psd1 = Get-RelaxedITModuleManifest -Name $Name
+    if ($psd1)
+    {
+        Import-Module -Name $psd1 -Global -ErrorAction Stop
+    }
+    else
+    {
+        Import-Module -Name $Name -Global -ErrorAction Stop
+    }
 }
 
 function Remove-RelaxedITOldModuleVersion
@@ -515,6 +561,25 @@ function Set-RelaxedITRootAcl
         Write-RelaxedIT -logtext "[WRN] icacls ""$Path"" rc $LASTEXITCODE : $out" -ForegroundColor Yellow
         return $false
     }
+    return (Set-RelaxedITSecretAcl -Path (Join-Path $Path "azlog.json"))
+}
+
+function Set-RelaxedITSecretAcl
+{
+    <#
+    .SYNOPSIS
+        Files with secrets (azlog.json: SAS token / account key): SYSTEM + Administrators only, no Users read.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    if (-not (Test-Path -Path $Path)) { return $true }
+    $out = & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" /C /Q 2>&1
+    if ($LASTEXITCODE -ne 0)
+    {
+        Write-RelaxedIT -logtext "[WRN] icacls ""$Path"" rc $LASTEXITCODE : $out" -ForegroundColor Yellow
+        return $false
+    }
     return $true
 }
 
@@ -647,7 +712,7 @@ function Repair-RelaxedITInstallation
         $null = Register-RelaxedITTask
     }
     # 3rd party part: data folder ACL (request\ user writable) + user notify task
-    Import-Module RelaxedIT.3rdParty -ErrorAction SilentlyContinue
+    try { Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty } catch { Write-RelaxedIT -logtext "[WRN] RelaxedIT.3rdParty not loadable: $($_.Exception.Message)" }
     if (Get-Command Repair-RelaxedIT3rdParty -ErrorAction SilentlyContinue)
     {
         Repair-RelaxedIT3rdParty
@@ -741,7 +806,8 @@ function RelaxedIT.Resources.OneclickInstall
     $null = Invoke-RelaxedITStep "Bootstrap" { $null = Install-RelaxedITBootstrap -Force }
     $null = Invoke-RelaxedITStep "Scheduled task" { $null = Register-RelaxedITTask }
     $null = Invoke-RelaxedITStep "3rd party: request folder + notify task" {
-        Import-Module RelaxedIT.3rdParty -ErrorAction Stop
+        # by path: this runs in Windows PowerShell 5.1 (install.ps1), which does not see pwsh's module folder
+        Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty
         Repair-RelaxedIT3rdParty
     }
 
@@ -784,19 +850,24 @@ function Test-RelaxedITInstallation
 
     foreach ($m in @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.3rdParty", "RelaxedIT.AzLog", "RelaxedIT.Tools"))
     {
-        $latest = Get-Module -ListAvailable -Name $m -ErrorAction SilentlyContinue | Sort-Object -Property Version -Descending | Select-Object -First 1
+        # file system view of both machine wide roots: Get-Module -ListAvailable in Windows PowerShell 5.1 (install.ps1)
+        # does not see Program Files\PowerShell\Modules, where the pwsh self update installs
+        $latest = Get-RelaxedITInstalledModuleVersion -Name $m | Select-Object -First 1
         if (-not $latest)
         {
-            Add-Check "module $m" $false "not installed"
-            continue
-        }
-        if ($latest.ModuleBase -notlike "$env:ProgramFiles*")
-        {
-            Add-Check "module $m" $false "installed outside Program Files (CurrentUser?) - SYSTEM task cannot see it: $($latest.ModuleBase)"
+            $other = Get-Module -ListAvailable -Name $m -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($other)
+            {
+                Add-Check "module $m" $false "installed outside Program Files (CurrentUser?) - SYSTEM task cannot see it: $($other.ModuleBase)"
+            }
+            else
+            {
+                Add-Check "module $m" $false "not installed"
+            }
             continue
         }
         $imports = if ($pwsh) { Test-RelaxedITModuleImport -Name $m -Version $latest.Version.ToString() } else { $false }
-        Add-Check "module $m" $imports "v$($latest.Version)"
+        Add-Check "module $m" $imports "v$($latest.Version) ($($latest.Path))"
     }
 
     $bootstrap = Join-Path $script:RelaxedITRoot "bootstrap.ps1"
@@ -805,11 +876,14 @@ function Test-RelaxedITInstallation
 
     Add-Check "scheduled task" (Test-RelaxedITTask) "$($script:RelaxedITTaskPath)$($script:RelaxedITTaskName)"
 
-    Import-Module RelaxedIT.3rdParty -ErrorAction SilentlyContinue
-    if (Get-Command Test-RelaxedIT3rdPartyNotifyTask -ErrorAction SilentlyContinue)
+    $notifyOk = $false
+    try
     {
-        Add-Check "notify task (user popups)" (Test-RelaxedIT3rdPartyNotifyTask) "\RelaxedIT\RelaxedIT Notify"
+        Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty
+        $notifyOk = Test-RelaxedIT3rdPartyNotifyTask
     }
+    catch { }
+    Add-Check "notify task (user popups)" $notifyOk "\RelaxedIT\RelaxedIT Notify"
 
     $usersCanWrite = $false
     try
@@ -828,11 +902,31 @@ function Test-RelaxedITInstallation
 
     $azlog = Join-Path $script:RelaxedITRoot "azlog.json"
     $azOk = $false
+    $azKey = $false
     if (Test-Path -Path $azlog)
     {
-        try { $azOk = -not ((Get-Content -Path $azlog -Raw | ConvertFrom-Json).sasToken -like "#*") } catch { }
+        try
+        {
+            $az = Get-Content -Path $azlog -Raw | ConvertFrom-Json
+            $azOk = -not ("$($az.sasToken)" -like "#*") -and "$($az.sasToken)" -ne ""
+            $azKey = ("$($az.accountKey)" -ne "") -and -not ("$($az.accountKey)" -like "#*")
+        }
+        catch { }
     }
-    Add-Check "Azure logging configured" $azOk "$azlog" "WRN"
+    Add-Check "Azure logging configured" ($azOk -or $azKey) "$azlog" "WRN"
+    Add-Check "no storage account key on client (use a table SAS)" (-not $azKey) "$azlog" "WRN"
+    if (Test-Path -Path $azlog)
+    {
+        $usersCanRead = $true
+        try
+        {
+            $usersCanRead = [bool]((Get-Acl -Path $azlog).Access | Where-Object {
+                    $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -in @("S-1-5-32-545", "S-1-5-11", "S-1-1-0")
+                })
+        }
+        catch { }
+        Add-Check "azlog.json secrets not readable by Users" (-not $usersCanRead) "$azlog"
+    }
 
     foreach ($c in $checks)
     {
@@ -857,6 +951,44 @@ function Test-RelaxedITInstallation
 # ---------------------------------------------------------------------------------------------
 # the task itself (called by bootstrap.ps1 in pwsh 7)
 # ---------------------------------------------------------------------------------------------
+function Get-RelaxedIT3rdPartyLastRun
+{
+    <#
+    .SYNOPSIS
+        lastRun summary the 3rd party child process wrote into 3rdParty\state.json ($null if missing/unreadable).
+    #>
+    param (
+        [string]$Path = (Join-Path $script:RelaxedITRoot "3rdParty\state.json")
+    )
+    if (-not (Test-Path -Path $Path)) { return $null }
+    try
+    {
+        $state = Get-Content -Path $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        return $state.lastRun
+    }
+    catch
+    {
+        return $null
+    }
+}
+
+function Get-RelaxedITTaskExitCode
+{
+    <#
+    .SYNOPSIS
+        Exit code of one task run: 0 = ok, 1 = finished with errors (failed apps or a broken step), 2 = patching failed.
+        bootstrap.ps1 passes it on, so "Last Run Result" in the Task Scheduler means something.
+    #>
+    param (
+        $PatchExitCode = 0,
+        [int]$FailedApps = 0,
+        [int]$StepErrors = 0
+    )
+    if ($null -ne $PatchExitCode -and "$PatchExitCode" -ne "" -and [int]$PatchExitCode -ne 0) { return 2 }
+    if ($FailedApps -gt 0 -or $StepErrors -gt 0) { return 1 }
+    return 0
+}
+
 function RelaxedIT.Update.Task
 {
     <#
@@ -868,6 +1000,8 @@ function RelaxedIT.Update.Task
         2. self update (every 72 h)           6. 3rd party patching in child process, waited for
         3. self heal (ACL, bootstrap, task)   7. timestamp + ping "Done" ONLY on success, else ping "Error" -> retry next hour
         4. resources + log cleanup (72 h)     8. driver updates with timeout
+    .OUTPUTS
+        [int] 0 = ok / nothing due, 1 = finished with errors, 2 = patching failed (see Get-RelaxedITTaskExitCode)
     #>
     param (
         [string]$LastrunTime = (Join-Path $script:RelaxedITRoot "Update.Task.json"),
@@ -877,6 +1011,10 @@ function RelaxedIT.Update.Task
         [int]$DriverTimeoutMinutes = 20
     )
 
+    # log first: also the "another run is active" line belongs into the daily task log
+    Start-RelaxedLog -action "Update.Task" -Daily
+    $script:RelaxedITStepErrors = 0
+
     $mutex = New-Object System.Threading.Mutex($false, "Global\RelaxedIT.UpdateTask")
     $hasLock = $false
     try { $hasLock = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
@@ -884,28 +1022,27 @@ function RelaxedIT.Update.Task
     {
         Write-RelaxedIT -logtext "[SKIP] another RelaxedIT.Update.Task is running."
         $mutex.Dispose()
-        return
+        return 0
     }
 
     try
     {
-        Start-RelaxedLog -action "Update.Task"
         $cfg = Get-RelaxedITClientConfig
         if ($maxhours -le 0) { $maxhours = [int]$cfg.patchIntervalHours }
         Write-RelaxedIT -logtext "[START] RelaxedIT.Update.Task ring $($cfg.ring), patch every $maxhours h, self update every $($cfg.moduleUpdateHours) h"
 
-        Invoke-RelaxedITStep "self update" { $null = RelaxedIT.Update.All -MaxHours ([int]$cfg.moduleUpdateHours) }
-        Invoke-RelaxedITStep "self heal" { Repair-RelaxedITInstallation }
-        Invoke-RelaxedITStep "resources" {
+        $null = Invoke-RelaxedITStep "self update" { $null = RelaxedIT.Update.All -MaxHours ([int]$cfg.moduleUpdateHours) }
+        $null = Invoke-RelaxedITStep "self heal" { $null = Repair-RelaxedITInstallation }
+        $null = Invoke-RelaxedITStep "resources" {
             $resStamp = Join-Path $script:RelaxedITRoot "Resources.json"
             if (Compare-LastRun -LastrunTime $resStamp -maxHours ([int]$cfg.moduleUpdateHours))
             {
-                RelaxedIT.Resources.Install
-                Install-RelaxedITAzLogPackage
+                $null = RelaxedIT.Resources.Install
+                $null = Install-RelaxedITAzLogPackage
                 Update-LastRunTime -LastrunTime $resStamp
             }
         }
-        Invoke-RelaxedITStep "log cleanup" {
+        $null = Invoke-RelaxedITStep "log cleanup" {
             $removed = Remove-RelaxedITOldLogs -Days 90
             if ($removed -gt 0) { Write-RelaxedIT -logtext "[INF] removed $removed old log file(s)" }
         }
@@ -919,40 +1056,64 @@ function RelaxedIT.Update.Task
         if (-not (Compare-LastRun -LastrunTime $LastrunTime -maxHours $maxhours))
         {
             # user clicked "Ja" in the popup: patch only those apps now, do not wait for the 8 h run
-            Invoke-RelaxedITStep "user requests" {
-                Import-Module RelaxedIT.3rdParty -ErrorAction SilentlyContinue
-                if ((Get-Command Test-RelaxedIT3rdPartyRequestPending -ErrorAction SilentlyContinue) -and (Test-RelaxedIT3rdPartyRequestPending))
+            $null = Invoke-RelaxedITStep "user requests" {
+                Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty
+                if (Test-RelaxedIT3rdPartyRequestPending)
                 {
                     $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update -OnlyRequested" -TimeoutMinutes $PatchTimeoutMinutes `
                         -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update -OnlyRequested"
                 }
             }
-            Invoke-RelaxedITStep "ping skip" { $null = RelaxedIT.AzLog.Run.Ping -action "Skip" }
-            return
+            # light heartbeat: no Windows Update scan, no package lists
+            $null = Invoke-RelaxedITStep "ping skip" { $null = RelaxedIT.AzLog.Run.Ping -action "Skip" }
+            $code = Get-RelaxedITTaskExitCode -StepErrors $script:RelaxedITStepErrors
+            Write-RelaxedIT -logtext "[END] not due, exit code $code"
+            return $code
         }
-        Invoke-RelaxedITStep "ping start" { $null = RelaxedIT.AzLog.Run.Ping -action "Start" }
+        $null = Invoke-RelaxedITStep "ping start" { $null = RelaxedIT.AzLog.Run.Ping -action "Start" }
 
-        $exitCode = Invoke-RelaxedITStep "3rd party patching" {
+        $patchExit = Invoke-RelaxedITStep "3rd party patching" {
             Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update" -TimeoutMinutes $PatchTimeoutMinutes `
                 -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update"
         }
+        $patchExit = @($patchExit | Where-Object { $_ -is [int] }) | Select-Object -Last 1
+        if ($null -eq $patchExit) { $patchExit = -2 } # step crashed before the child returned
 
-        if ($exitCode -eq 0)
+        # what the child did (written by RelaxedIT.3rdParty.Update into state.json)
+        $lastRun = Get-RelaxedIT3rdPartyLastRun
+        $details = @{}
+        $failedApps = 0
+        if ($lastRun)
+        {
+            $failedApps = [int]$lastRun.failed
+            $details = @{
+                patchOutdated = [int]$lastRun.outdated; patchOk = [int]$lastRun.ok; patchBusy = [int]$lastRun.busy
+                patchFailed = $failedApps; patchEngines = [string]$lastRun.engines; patchTime = [string]$lastRun.time
+            }
+        }
+        $details["patchExitCode"] = [int]$patchExit
+
+        if ($patchExit -eq 0)
         {
             Update-LastRunTime -LastrunTime $LastrunTime
-            Invoke-RelaxedITStep "ping done" { $null = RelaxedIT.AzLog.Run.Ping -action "Done" }
-            Write-RelaxedIT -logtext "[DONE] 3rd party patching ok, timestamp updated."
+            $action = if ($failedApps -gt 0) { "DoneWithErrors" } else { "Done" }
+            $null = Invoke-RelaxedITStep "ping $action" { $null = RelaxedIT.AzLog.Run.Ping -action $action -Details $details }
+            Write-RelaxedIT -logtext "[DONE] 3rd party patching finished ($failedApps app(s) failed), timestamp updated."
         }
         else
         {
-            Write-RelaxedIT -logtext "[WRN] 3rd party patching failed (exit $exitCode). Timestamp NOT updated -> retry at next trigger." -ForegroundColor Yellow
-            Invoke-RelaxedITStep "ping error" { $null = RelaxedIT.AzLog.Run.Ping -action "Error" }
+            Write-RelaxedIT -logtext "[WRN] 3rd party patching failed (exit $patchExit). Timestamp NOT updated -> retry at next trigger." -ForegroundColor Yellow
+            $null = Invoke-RelaxedITStep "ping error" { $null = RelaxedIT.AzLog.Run.Ping -action "Error" -Details $details }
         }
 
-        Invoke-RelaxedITStep "driver updates" {
+        $null = Invoke-RelaxedITStep "driver updates" {
             $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.WindowsDrivers" -TimeoutMinutes $DriverTimeoutMinutes `
                 -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.WindowsDrivers"
         }
+
+        $code = Get-RelaxedITTaskExitCode -PatchExitCode $patchExit -FailedApps $failedApps -StepErrors $script:RelaxedITStepErrors
+        Write-RelaxedIT -logtext "[END] exit code $code (patch exit $patchExit, failed apps $failedApps, step errors $($script:RelaxedITStepErrors))"
+        return $code
     }
     finally
     {

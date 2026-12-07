@@ -1,4 +1,4 @@
-#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+﻿#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
 # Pure logic tests: run on any OS (pwsh 7) and in CI. Windows only parts (task, ACL, choco) are covered by the
 # Windows Sandbox end to end test.
 #   Invoke-Pester -Path ./tests
@@ -188,5 +188,44 @@ Describe "Remove-RelaxedITOldModuleVersion (both module roots, file system)" {
 
     It "does nothing when the module is missing" {
         Remove-RelaxedITOldModuleVersion -Name "RelaxedIT.Missing" -Root $winps, $core | Should -Be 0
+    }
+}
+
+Describe "Get-RelaxedITModuleManifest (Windows PowerShell 5.1 does not see pwsh's module folder)" {
+    It "returns the newest psd1 across both roots" {
+        $winps = Join-Path $script:tmp ("winps-" + [guid]::NewGuid())
+        $core = Join-Path $script:tmp ("core-" + [guid]::NewGuid())
+        foreach ($p in @("$winps/RelaxedIT.Fake/0.0.26", "$core/RelaxedIT.Fake/0.1.2", "$core/RelaxedIT.Fake/0.1.3"))
+        {
+            New-Item -ItemType Directory -Path $p -Force | Out-Null
+        }
+        # 0.1.3 is a half installed folder without manifest -> skipped
+        Set-Content -Path "$winps/RelaxedIT.Fake/0.0.26/RelaxedIT.Fake.psd1" -Value "@{}"
+        Set-Content -Path "$core/RelaxedIT.Fake/0.1.2/RelaxedIT.Fake.psd1" -Value "@{}"
+        $psd1 = Get-RelaxedITModuleManifest -Name "RelaxedIT.Fake" -Root $winps, $core
+        $psd1 | Should -BeLike "*0.1.2*RelaxedIT.Fake.psd1"
+        Get-RelaxedITModuleManifest -Name "RelaxedIT.Missing" -Root $winps, $core | Should -BeNullOrEmpty
+    }
+}
+
+Describe "Get-RelaxedITTaskExitCode (Last Run Result in the Task Scheduler)" {
+    It "0 when everything is fine" { Get-RelaxedITTaskExitCode -PatchExitCode 0 | Should -Be 0 }
+    It "1 when apps failed or a step broke" {
+        Get-RelaxedITTaskExitCode -PatchExitCode 0 -FailedApps 2 | Should -Be 1
+        Get-RelaxedITTaskExitCode -StepErrors 1 | Should -Be 1
+    }
+    It "2 when the patching itself failed or timed out" {
+        Get-RelaxedITTaskExitCode -PatchExitCode 1 | Should -Be 2
+        Get-RelaxedITTaskExitCode -PatchExitCode -1 | Should -Be 2
+    }
+}
+
+Describe "Get-RelaxedIT3rdPartyLastRun" {
+    It "reads lastRun from state.json and survives a broken file" {
+        $p = Join-Path $script:tmp "state.json"
+        @{ lastRun = @{ outdated = 3; ok = 1; busy = 1; failed = 1; engines = "2/2" } } | ConvertTo-Json -Depth 4 | Set-Content -Path $p
+        (Get-RelaxedIT3rdPartyLastRun -Path $p).failed | Should -Be 1
+        "{ broken" | Set-Content -Path $p
+        Get-RelaxedIT3rdPartyLastRun -Path $p | Should -BeNullOrEmpty
     }
 }
