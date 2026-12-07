@@ -1,4 +1,4 @@
-# BootstrapVersion: 2
+# BootstrapVersion: 3
 <#
 .SYNOPSIS
     RelaxedIT bootstrap - the scheduled task runs THIS file, never a module directly.
@@ -18,7 +18,9 @@
     and only replaced when the module ships a higher "BootstrapVersion" that parses cleanly.
 
 .NOTES
-    Exit codes: 0 = handed over and task finished with 0, 1 = task returned an error, 2 = no working module, 3 = no pwsh
+    Exit codes (= "Last Run Result" in the Task Scheduler):
+      0 = ok, 1 = task finished with errors (failed apps / broken step), 2 = no working module or patching failed,
+      3 = no pwsh, 4 = task crashed (exception)
 #>
 [CmdletBinding()]
 param (
@@ -156,7 +158,10 @@ function Repair-Modules
 }
 
 # ---------------------------------------------------------------- main
-Write-BootstrapLog "[START] bootstrap v1 as $([Environment]::UserName) on $env:COMPUTERNAME"
+$bootstrapVersion = 0
+$firstLine = Get-Content -Path $PSCommandPath -TotalCount 1 -ErrorAction SilentlyContinue
+if ($firstLine -match 'BootstrapVersion:\s*(\d+)') { $bootstrapVersion = [int]$Matches[1] }
+Write-BootstrapLog "[START] bootstrap v$bootstrapVersion as $([Environment]::UserName) on $env:COMPUTERNAME"
 
 $pwsh = Get-PwshPath
 if (-not $pwsh)
@@ -184,13 +189,16 @@ if (-not $version)
 }
 
 Write-BootstrapLog "[RUN] RelaxedIT.Update $version -> RelaxedIT.Update.Task"
-$run = "Import-Module RelaxedIT.Update -RequiredVersion '$version' -Force -ErrorAction Stop; RelaxedIT.Update.Task"
-$rc = Invoke-Pwsh -Pwsh $pwsh -Command ("try { $run; exit 0 } catch { Write-Error `$_; exit 1 }")
-Write-BootstrapLog "[DONE] RelaxedIT.Update.Task rc $rc"
+# RelaxedIT.Update.Task returns 0/1/2 (newer versions); older versions return nothing -> 0
+$run = "Import-Module RelaxedIT.Update -RequiredVersion '$version' -Force -ErrorAction Stop; " +
+       "`$r = @(RelaxedIT.Update.Task) | Where-Object { `$_ -is [int] } | Select-Object -Last 1; if (`$null -eq `$r) { `$r = 0 }"
+$rc = Invoke-Pwsh -Pwsh $pwsh -Command ("try { $run; exit `$r } catch { Write-Error `$_; exit 4 }")
+$meaning = switch ($rc) { 0 { "ok" } 1 { "finished with errors" } 2 { "patching failed" } 4 { "task crashed" } default { "unexpected" } }
+Write-BootstrapLog "[DONE] RelaxedIT.Update.Task rc $rc ($meaning)"
 
 # bootstrap logs are monthly files, keep ~1 year
 Get-ChildItem -Path $logDir -Filter "bootstrap_*.log" -File -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-400) } |
     Remove-Item -Force -ErrorAction SilentlyContinue
 
-if ($rc -eq 0) { exit 0 } else { exit 1 }
+exit $rc

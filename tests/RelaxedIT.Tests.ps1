@@ -53,4 +53,28 @@ Describe "Remove-RelaxedITOldLogs" {
         Test-Path (Join-Path $dir "new.log") | Should -BeTrue
         Test-Path (Join-Path $dir "old.json") | Should -BeTrue
     }
+
+    It "keeps bootstrap_*.log (bootstrap.ps1 keeps them ~400 days itself)" {
+        $dir = Join-Path $script:tmp "logs-boot"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $boot = New-Item -ItemType File -Path (Join-Path $dir "bootstrap_2026-01.log") -Force
+        $boot.LastWriteTime = (Get-Date).AddDays(-200)
+        Remove-RelaxedITOldLogs -Days 90 -Path $dir | Should -Be 0
+        Test-Path (Join-Path $dir "bootstrap_2026-01.log") | Should -BeTrue
+    }
+}
+
+Describe "Start-RelaxedLog -Daily" {
+    It "uses one file per day and action" {
+        $before = $env:relaxedlog
+        try
+        {
+            Start-RelaxedLog -action "Update.Task" -logfilepath (Join-Path $script:tmp "default.log") -Daily
+            $env:relaxedlog | Should -BeLike ("*Update.Task_" + [datetime]::UtcNow.ToString("yyyy-MM-dd") + ".log")
+        }
+        finally
+        {
+            $env:relaxedlog = $before
+        }
+    }
 }

@@ -18,6 +18,27 @@ missing version numbers are for refactoring, tests and code optimisations.
 - bootstrap.ps1 (v2) also finds RelaxedIT.Update versions that the pwsh self update installed to `PowerShell\Modules`,
   which Windows PowerShell 5.1 does not list.
 
+### Robustness + transparency review (2026-12-07)
+
+- notify task (popups) works in Windows PowerShell 5.1 again: it imports the newest RelaxedIT + RelaxedIT.3rdParty by
+  path from both module folders (5.1 does not see `PowerShell\Modules`). Existing notify tasks are re-registered
+  automatically (description tag `[notify-v2]`). The smoke test and the installer read the module folders from disk too.
+- failed upgrades no longer count as "busy": they never trigger popups/voice, are listed in `state.json` warnings and
+  are only retried once a day after 5 failures in a row (`failCount`, history result `deferred`).
+- winget listing errors (offline, broken source) no longer look like "everything up to date": the engine counts as
+  failed, the pending list stays, no timestamp, ping "Error". `inventory.json` has `complete = false` then.
+- azlog.json (SAS token / key) is readable for SYSTEM + Administrators only. `RelaxedIT.AzLog.AddToken` creates a
+  table SAS with add+update only (the account-wide SAS fallback is gone). A storage account key on a client is
+  reported (ping log + smoke test).
+- exit codes: task 0 = ok, 1 = finished with errors, 2 = patching failed, 4 = crashed (bootstrap v3 passes them to
+  the Task Scheduler "Last Run Result"). Ping `DoneWithErrors` + patch counters (patchOk, patchFailed, ...).
+- failed choco/winget upgrades log the last 15 output lines, choco uninstall and driver updates log their results.
+- hourly "Skip" ping is a plain heartbeat (no Windows Update scan, no package list); long texts are cut to fit Azure.
+- RelaxedIT.AzLog no longer installs packages when the module is imported (no network side effect, no recursion
+  for normal users).
+- one task log per day (`Update.Task_yyyy-MM-dd.log`), the log cleanup keeps `bootstrap_*.log`, log write errors are
+  reported, fallback log files are named after the calling script.
+
 * get-help for all modules
 * RelaxedIT.GetConfigfromAz ? (Company/Unit/Team)
 

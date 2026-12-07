@@ -131,10 +131,46 @@ Describe "Update-RelaxedIT3rdPartyPending" {
         Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "busy" -Now $t0
         Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "busy" -Now $t0.AddHours(8)
         $pending[0].level | Should -Be 0
-        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "failed" -Now $t0.AddHours(16)
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "busy" -Now $t0.AddHours(16)
         $pending.Count | Should -Be 1
         $pending[0].busyCount | Should -Be 3
         $pending[0].level | Should -Be 1
+    }
+
+    It "never escalates a failing installer to the user (closing apps would not help)" {
+        1..4 | ForEach-Object { Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "failed" -Now $t0.AddHours(8 * $_) }
+        $pending.Count | Should -Be 1
+        $pending[0].busyCount | Should -Be 0
+        $pending[0].failCount | Should -Be 4
+        $pending[0].level | Should -Be 0
+    }
+
+    It "drops the popup level when a busy app fails after it was closed" {
+        1..3 | ForEach-Object { Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "busy" -Now $t0.AddHours(8 * $_) }
+        $pending[0].level | Should -Be 1
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "failed" -Now $t0.AddHours(32)
+        $pending[0].level | Should -Be 0
+        $pending[0].failCount | Should -Be 1
+    }
+
+    It "cleans up legacy entries (no failCount) that counted failures as busy" {
+        $legacy = [pscustomobject]@{
+            engine = "winget"; id = "Mozilla.Firefox.de"; name = "Firefox"; current = "132"; available = "133"
+            busyCount = 7; firstBusy = $t0.ToString("o"); lastTry = $null; lastResult = "failed"; process = @(); level = 2
+        }
+        $null = $pending.Add($legacy)
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "failed" -Now $t0.AddHours(8)
+        $pending[0].busyCount | Should -Be 0
+        $pending[0].level | Should -Be 0
+        $pending[0].failCount | Should -Be 1
+    }
+
+    It "defers an app after 5 failures in a row to one try per day" {
+        1..5 | ForEach-Object { Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "failed" -Now $t0 }
+        Test-RelaxedIT3rdPartyDeferred -Entry $pending[0] -Now $t0.AddHours(8) | Should -BeTrue
+        Test-RelaxedIT3rdPartyDeferred -Entry $pending[0] -Now $t0.AddHours(25) | Should -BeFalse
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "deferred" -Now $t0.AddHours(8)
+        $pending[0].failCount | Should -Be 5
     }
 
     It "removes the app once it is updated" {
@@ -146,6 +182,43 @@ Describe "Update-RelaxedIT3rdPartyPending" {
     It "does not track pinned apps" {
         Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "pinned" -Now $t0
         $pending.Count | Should -Be 0
+    }
+}
+
+Describe "winget exit codes when listing" {
+    It "treats 0 and 'no applications found' as a complete list" {
+        Test-RelaxedITWingetListExitCode -ExitCode 0 | Should -BeTrue
+        Test-RelaxedITWingetListExitCode -ExitCode -1978335212 | Should -BeTrue
+    }
+
+    It "treats everything else (offline, broken source) as failed, not as 'no updates'" {
+        Test-RelaxedITWingetListExitCode -ExitCode -1978335217 | Should -BeFalse
+        Test-RelaxedITWingetListExitCode -ExitCode 1 | Should -BeFalse
+    }
+
+    It "throws in Get-RelaxedITWingetOutdated on a failed listing" {
+        Mock -ModuleName RelaxedIT.3rdParty Invoke-RelaxedITWinget { [pscustomobject]@{ ExitCode = -1978335217; Lines = @("Failed when searching source: winget") } }
+        { Get-RelaxedITWingetOutdated } | Should -Throw "*exit code -1978335217*"
+    }
+}
+
+Describe "Get-RelaxedITTailText" {
+    It "keeps the last non empty lines without progress garbage" {
+        $t = Get-RelaxedITTailText -Lines @("a", "", "  - ", "b", "x`rc") -Count 2
+        $t | Should -Be "b | c"
+    }
+}
+
+Describe "Notify task command (runs in Windows PowerShell 5.1)" {
+    It "parses, imports by path from both module roots and is ASCII" {
+        $cmd = Get-RelaxedIT3rdPartyNotifyCommand
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseInput($cmd, [ref]$null, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+        $cmd | Should -Match "PowerShell\\Modules"
+        $cmd | Should -Match "WindowsPowerShell\\Modules"
+        $cmd | Should -Match "RelaxedIT.3rdParty.Notify"
+        @([Text.Encoding]::UTF8.GetBytes($cmd) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
     }
 }
 
