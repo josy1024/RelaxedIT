@@ -32,6 +32,11 @@ Task (stündlich + Start + Anmeldung)
          8. Treiber-Updates, eigener Schritt, 20 min Timeout
 ```
 
+Die Schritte stehen als Liste in `Get-RelaxedITTaskStep` (Name, Phase always/notDue/due/afterPatch, Pflicht ja/nein).
+Optionale Schritte lassen sich pro Client in `relaxedit.json` abschalten (`"disabledSteps": ["driver updates"]`).
+Jeder Lauf landet in `C:\ProgramData\RelaxedIT\run.json` (fällige Läufe zusätzlich in `lastpatchrun.json`).
+Reporting liest nur run.json (`"reporters": ["azlog"]`), der Orchestrator kennt kein Reporting-Ziel.
+
 Jeder Schritt hat sein eigenes try/catch. Das Selbst-Update läuft immer zuerst: Auch wenn der Patching-Teil kaputt ist,
 kann sich der Client selbst reparieren.
 

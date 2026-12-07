@@ -254,3 +254,111 @@ Describe "SYSTEM task command (bootstrap with self heal)" {
     }
 }
 
+
+Describe "task steps as data (Get-RelaxedITTaskStep)" {
+    It "self update comes first and self heal + patching cannot be switched off" {
+        $steps = @(Get-RelaxedITTaskStep)
+        $steps[0].Name | Should -Be "self update"
+        @($steps | Where-Object { $_.Required }).Name | Should -Be @("self update", "self heal", "3rd party patching")
+        @($steps | Where-Object { $_.When -notin @("always", "notDue", "due", "afterPatch") }) | Should -BeNullOrEmpty
+        @($steps | Where-Object { $_.When -eq "due" }).Count | Should -Be 1
+        @($steps.Name | Sort-Object -Unique).Count | Should -Be $steps.Count
+    }
+}
+
+Describe "RelaxedIT.Update.Task orchestrator (mocked steps, run.json, reporters)" {
+    BeforeAll {
+        # stub, RelaxedIT.AzLog is not loaded in the tests; the mock below records the calls
+        function global:RelaxedIT.AzLog.Run.Ping { param($action, $Details) }
+        $script:oldRoot = InModuleScope RelaxedIT.Update { $script:RelaxedITRoot }
+    }
+    AfterAll {
+        InModuleScope RelaxedIT.Update -Parameters @{ r = $script:oldRoot } { param($r) $script:RelaxedITRoot = $r }
+        Remove-Item -Path function:global:RelaxedIT.AzLog.Run.Ping -ErrorAction SilentlyContinue
+    }
+    BeforeEach {
+        $script:root = Join-Path $script:tmp ("task-" + [guid]::NewGuid())
+        New-Item -ItemType Directory -Path $script:root -Force | Out-Null
+        InModuleScope RelaxedIT.Update -Parameters @{ r = $script:root } { param($r) $script:RelaxedITRoot = $r }
+        $global:RelaxedITTestOrder = New-Object System.Collections.ArrayList
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITTaskStep {
+            @(
+                [pscustomobject]@{ Name = "a"; When = "always"; Required = $true; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("a:$($ctx.PatchTimeoutMinutes)") } }
+                [pscustomobject]@{ Name = "boom"; When = "always"; Required = $false; Script = { param($ctx) throw "kaputt" } }
+                [pscustomobject]@{ Name = "b"; When = "always"; Required = $false; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("b") } }
+                [pscustomobject]@{ Name = "nd"; When = "notDue"; Required = $false; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("nd") } }
+                [pscustomobject]@{ Name = "patch"; When = "due"; Required = $true; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("patch"); 0 } }
+                [pscustomobject]@{ Name = "drv"; When = "afterPatch"; Required = $false; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("drv") } }
+            )
+        }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedIT3rdPartyLastRun {
+            [pscustomobject]@{ outdated = 3; ok = 2; busy = 0; failed = 1; engines = "2/2"; time = "t" }
+        }
+        Mock -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping { }
+    }
+
+    It "due run: steps in order, a broken step does not stop the next, run.json + lastpatchrun.json, Start then DoneWithErrors" {
+        $code = RelaxedIT.Update.Task -LastrunTime (Join-Path $script:root "lr.json") -PatchTimeoutMinutes 7
+        $code | Should -Be 1
+        ($global:RelaxedITTestOrder -join ",") | Should -Be "a:7,b,patch,drv"
+        $run = Get-RelaxedITRun -Root $script:root
+        $run.schemaVersion | Should -Be 1
+        $run.due | Should -BeTrue
+        $run.action | Should -Be "DoneWithErrors"
+        $run.exitCode | Should -Be 1
+        $run.end | Should -Not -BeNullOrEmpty
+        $run.patch.failed | Should -Be 1
+        ($run.steps | Where-Object name -eq "boom").status | Should -Be "error"
+        ($run.steps | Where-Object name -eq "boom").error | Should -Be "kaputt"
+        (Get-RelaxedITRun -Root $script:root -LastPatch).action | Should -Be "DoneWithErrors"
+        Should -Invoke -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping -Times 1 -Exactly -ParameterFilter { $action -eq "Start" -and -not $Details }
+        Should -Invoke -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping -Times 1 -Exactly -ParameterFilter {
+            $action -eq "DoneWithErrors" -and $Details.patchFailed -eq 1 -and $Details.patchExitCode -eq 0 -and $Details.patchEngines -eq "2/2"
+        }
+    }
+
+    It "not due: only notDue steps, light Skip ping, lastpatchrun.json stays" {
+        $lr = Join-Path $script:root "lr.json"
+        Update-LastRunTime -LastrunTime $lr
+        '{ "due": true, "action": "Done" }' | Set-Content -Path (Join-Path $script:root "lastpatchrun.json")
+        $null = RelaxedIT.Update.Task -LastrunTime $lr
+        ($global:RelaxedITTestOrder -join ",") | Should -Be "a:120,b,nd"
+        (Get-RelaxedITRun -Root $script:root).action | Should -Be "Skip"
+        (Get-RelaxedITRun -Root $script:root).due | Should -BeFalse
+        (Get-RelaxedITRun -Root $script:root -LastPatch).action | Should -Be "Done"
+        Should -Invoke -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping -Times 1 -Exactly -ParameterFilter { $action -eq "Skip" -and -not $Details }
+    }
+
+    It "disabledSteps skips optional steps only, unknown reporters are ignored" {
+        '{ "disabledSteps": ["b", "a", "drv"], "reporters": ["azlog", "nope"] }' | Set-Content -Path (Join-Path $script:root "relaxedit.json")
+        $null = RelaxedIT.Update.Task -LastrunTime (Join-Path $script:root "lr.json")
+        ($global:RelaxedITTestOrder -join ",") | Should -Be "a:120,patch"
+        $run = Get-RelaxedITRun -Root $script:root
+        ($run.steps | Where-Object name -eq "b").status | Should -Be "disabled"
+        ($run.steps | Where-Object name -eq "drv").status | Should -Be "disabled"
+        Should -Invoke -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping -Times 2 -Exactly
+    }
+
+    It "patching that returns no exit code counts as failed: Error ping, no timestamp, exit 2" {
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITTaskStep {
+            @([pscustomobject]@{ Name = "patch"; When = "due"; Required = $true; Script = { param($ctx) throw "child crashed" } })
+        }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedIT3rdPartyLastRun { $null }
+        $lr = Join-Path $script:root "lr.json"
+        RelaxedIT.Update.Task -LastrunTime $lr | Should -Be 2
+        Test-Path -Path $lr | Should -BeFalse
+        (Get-RelaxedITRun -Root $script:root).action | Should -Be "Error"
+        Should -Invoke -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping -Times 1 -Exactly -ParameterFilter {
+            $action -eq "Error" -and $Details.Count -eq 1 -and $Details.patchExitCode -eq -2
+        }
+    }
+
+    It "a broken reporter is a step error, the task still finishes" {
+        Mock -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping { throw "table offline" }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedIT3rdPartyLastRun { [pscustomobject]@{ failed = 0 } }
+        $code = RelaxedIT.Update.Task -LastrunTime (Join-Path $script:root "lr.json")
+        $code | Should -Be 1
+        ($global:RelaxedITTestOrder -join ",") | Should -Be "a:120,b,patch,drv"
+        @((Get-RelaxedITRun -Root $script:root).steps | Where-Object { $_.name -like "report azlog*" -and $_.status -eq "error" }).Count | Should -Be 2
+    }
+}

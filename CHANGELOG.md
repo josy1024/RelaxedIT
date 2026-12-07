@@ -10,6 +10,17 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Changed: task steps as data + run.json (2026-12-07)
+
+- `RelaxedIT.Update.Task` runs its steps from one list (`Get-RelaxedITTaskStep`: name, phase, required, script).
+  A new step is one entry there. Optional steps can be switched off per client in `relaxedit.json`
+  (`"disabledSteps": ["driver updates"]`); self update, self heal and patching cannot be switched off.
+- every run writes `C:\ProgramData\RelaxedIT\run.json` (steps with status/duration/error, patch counters, action,
+  exit code); runs that were due are also kept as `lastpatchrun.json`. Read with `Get-RelaxedITRun [-LastPatch]`.
+- reporting reads only run.json: `Send-RelaxedITRunReport` hands the run to every reporter in `relaxedit.json`
+  `"reporters"` (default `["azlog"]`). The Azure Table gets the same actions and columns as before.
+  A new reporter is one function + one entry in `$script:RelaxedITReporters`.
+
 ### Fixed
 
 - old module versions were never removed when they sat in the other PowerShell edition's folder

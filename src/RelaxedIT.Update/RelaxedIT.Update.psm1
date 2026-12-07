@@ -71,6 +71,8 @@ function Get-RelaxedITClientConfig
         ringDelayHours     minimum age of a PowerShell Gallery release before ring 1 installs it (default 48)
         moduleUpdateHours  how often the RelaxedIT modules update themselves (default 72)
         patchIntervalHours how often 3rd party apps get patched (default 8)
+        disabledSteps      task steps to skip by name, e.g. ["driver updates"] (see Get-RelaxedITTaskStep, default none)
+        reporters          where a run gets reported, read from run.json (see Send-RelaxedITRunReport, default ["azlog"])
     #>
     [CmdletBinding()]
     param (
@@ -82,6 +84,8 @@ function Get-RelaxedITClientConfig
         ringDelayHours     = 48
         moduleUpdateHours  = 72
         patchIntervalHours = 8
+        disabledSteps      = @()
+        reporters          = @("azlog")
     }
 
     if (Test-Path -Path $Path)
@@ -143,19 +147,31 @@ function Invoke-RelaxedITStep
     #>
     param (
         [string]$Name,
-        [scriptblock]$Script
+        [scriptblock]$Script,
+        # passed to the script block, e.g. the task context of RelaxedIT.Update.Task
+        [object[]]$ArgumentList = @()
     )
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $status = "ok"
+    $errText = $null
     try
     {
         Write-RelaxedIT -logtext "[STEP] $Name"
-        & $Script
+        & $Script @ArgumentList
     }
     catch
     {
         # counted, so RelaxedIT.Update.Task can report "finished with errors" (exit code) instead of always 0
         $script:RelaxedITStepErrors++
+        $status = "error"
+        $errText = "" + $_.Exception.Message
         Write-RelaxedIT -logtext "[ERR] step ""$Name"": $($_.Exception.Message)" -ForegroundColor Red
         Write-RelaxedIT -logtext ("" + $_.ScriptStackTrace) -ForegroundColor Red
+    }
+    finally
+    {
+        # inside a task run: every step lands in run.json
+        Add-RelaxedITRunStep -Name $Name -Status $status -Seconds $watch.Elapsed.TotalSeconds -ErrorText $errText
     }
 }
 $script:RelaxedITStepErrors = 0
@@ -1087,17 +1103,286 @@ function Get-RelaxedITTaskExitCode
     return 0
 }
 
+# ---------------------------------------------------------------------------------------------
+# task steps as data + run.json
+#   new step      = one entry in Get-RelaxedITTaskStep
+#   new reporter  = one function + one entry in $script:RelaxedITReporters, it only reads run.json
+# ---------------------------------------------------------------------------------------------
+$script:RelaxedITRun = $null
+$script:RelaxedITRunSchemaVersion = 1
+
+function Get-RelaxedITTaskStep
+{
+    <#
+    .SYNOPSIS
+        The steps of one task run, in order. Every script block gets the task context ($ctx) as only argument.
+    .DESCRIPTION
+        When      always     every run, before the "due?" check (self update first: a client can repair itself
+                             even when the 3rd party part is broken)
+                  notDue     only when patching is not due (hourly runs between the 8 h runs)
+                  due        the patching itself, its output is the child exit code
+                  afterPatch after the patching (also when it failed)
+        Required  $true = cannot be switched off via relaxedit.json "disabledSteps" (self healing + patching)
+    #>
+    @(
+        [pscustomobject]@{ Name = "self update"; When = "always"; Required = $true; Script = {
+                param($ctx)
+                $null = RelaxedIT.Update.All -MaxHours ([int]$ctx.Config.moduleUpdateHours)
+            }
+        }
+        [pscustomobject]@{ Name = "self heal"; When = "always"; Required = $true; Script = {
+                param($ctx)
+                $null = Repair-RelaxedITInstallation
+            }
+        }
+        [pscustomobject]@{ Name = "resources"; When = "always"; Required = $false; Script = {
+                param($ctx)
+                $resStamp = Join-Path $ctx.Root "Resources.json"
+                if (Compare-LastRun -LastrunTime $resStamp -maxHours ([int]$ctx.Config.moduleUpdateHours))
+                {
+                    $null = RelaxedIT.Resources.Install
+                    $null = Install-RelaxedITAzLogPackage
+                    Update-LastRunTime -LastrunTime $resStamp
+                }
+            }
+        }
+        [pscustomobject]@{ Name = "log cleanup"; When = "always"; Required = $false; Script = {
+                param($ctx)
+                $removed = Remove-RelaxedITOldLogs -Days 90
+                if ($removed -gt 0) { Write-RelaxedIT -logtext "[INF] removed $removed old log file(s)" }
+            }
+        }
+        [pscustomobject]@{ Name = "user requests"; When = "notDue"; Required = $false; Script = {
+                # user clicked "Ja" in the popup: patch only those apps now, do not wait for the 8 h run
+                param($ctx)
+                Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty
+                if (Test-RelaxedIT3rdPartyRequestPending)
+                {
+                    $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update -OnlyRequested" -TimeoutMinutes $ctx.PatchTimeoutMinutes `
+                        -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update -OnlyRequested"
+                }
+            }
+        }
+        [pscustomobject]@{ Name = "3rd party patching"; When = "due"; Required = $true; Script = {
+                param($ctx)
+                Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update" -TimeoutMinutes $ctx.PatchTimeoutMinutes `
+                    -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update"
+            }
+        }
+        [pscustomobject]@{ Name = "driver updates"; When = "afterPatch"; Required = $false; Script = {
+                param($ctx)
+                $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.WindowsDrivers" -TimeoutMinutes $ctx.DriverTimeoutMinutes `
+                    -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.WindowsDrivers"
+            }
+        }
+    )
+}
+
+function Invoke-RelaxedITTaskPhase
+{
+    <#
+    .SYNOPSIS
+        Runs all steps of one phase (When) in order, each in its own try/catch. Returns what the steps return.
+        A step listed in $Disabled is skipped (and noted in run.json), unless it is Required.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][object[]]$Steps,
+        [Parameter(Mandatory = $true)][string]$When,
+        $Context,
+        [string[]]$Disabled = @()
+    )
+    foreach ($step in @($Steps | Where-Object { $_.When -eq $When }))
+    {
+        if ($Disabled -contains $step.Name)
+        {
+            if ($step.Required)
+            {
+                Write-RelaxedIT -logtext "[WRN] step ""$($step.Name)"" is required, ""disabledSteps"" in relaxedit.json ignored" -ForegroundColor Yellow
+            }
+            else
+            {
+                Write-RelaxedIT -logtext "[SKIP] step ""$($step.Name)"" disabled in relaxedit.json"
+                Add-RelaxedITRunStep -Name $step.Name -Status "disabled"
+                continue
+            }
+        }
+        Invoke-RelaxedITStep -Name $step.Name -Script $step.Script -ArgumentList @(, $Context)
+    }
+}
+
+function New-RelaxedITRun
+{
+    <#
+    .SYNOPSIS
+        Starts the summary of one task run (lives in memory until Save-RelaxedITRun writes it to run.json).
+    #>
+    param (
+        [int]$Ring = 1
+    )
+    $version = $null
+    $mod = Get-Module RelaxedIT.Update
+    if ($mod) { $version = "" + ($mod | Sort-Object Version -Descending | Select-Object -First 1).Version }
+    $script:RelaxedITRun = [ordered]@{
+        schemaVersion = $script:RelaxedITRunSchemaVersion
+        computer      = [System.Environment]::MachineName
+        version       = $version
+        ring          = $Ring
+        start         = (Get-Date).ToString("o")
+        end           = $null
+        due           = $null
+        action        = "Running"
+        exitCode      = $null
+        steps         = New-Object System.Collections.ArrayList
+        patch         = $null
+    }
+    return $script:RelaxedITRun
+}
+
+function Add-RelaxedITRunStep
+{
+    <#
+    .SYNOPSIS
+        Notes one step result in the current run. Does nothing outside a task run.
+    #>
+    param (
+        [string]$Name,
+        [string]$Status,
+        [double]$Seconds = 0,
+        [string]$ErrorText = $null
+    )
+    if ($null -eq $script:RelaxedITRun) { return }
+    $entry = [ordered]@{ name = $Name; status = $Status; seconds = [math]::Round($Seconds, 1) }
+    if ($ErrorText) { $entry["error"] = $ErrorText }
+    $null = $script:RelaxedITRun.steps.Add($entry)
+}
+
+function Save-RelaxedITRun
+{
+    <#
+    .SYNOPSIS
+        Writes the current run to run.json (atomic). A run that was due is also kept as lastpatchrun.json,
+        so the hourly "Skip" runs do not hide the last real patch run.
+    #>
+    param (
+        [string]$Root = $script:RelaxedITRoot
+    )
+    if ($null -eq $script:RelaxedITRun) { return $null }
+    if (-not (Test-Path -Path $Root)) { New-Item -ItemType Directory -Path $Root -Force | Out-Null }
+    $path = Join-Path $Root "run.json"
+    $tmp = "$path.tmp"
+    ([pscustomobject]$script:RelaxedITRun) | ConvertTo-Json -Depth 6 | Set-Content -Path $tmp -Encoding UTF8
+    Move-Item -Path $tmp -Destination $path -Force
+    if ($script:RelaxedITRun.due -eq $true)
+    {
+        Copy-Item -Path $path -Destination (Join-Path $Root "lastpatchrun.json") -Force
+    }
+    return $path
+}
+
+function Get-RelaxedITRun
+{
+    <#
+    .SYNOPSIS
+        Reads run.json (last task run) or lastpatchrun.json (-LastPatch). $null if missing/unreadable.
+    #>
+    param (
+        [string]$Root = $script:RelaxedITRoot,
+        [switch]$LastPatch,
+        [string]$Path
+    )
+    if (-not $Path) { $Path = Join-Path $Root $(if ($LastPatch) { "lastpatchrun.json" } else { "run.json" }) }
+    if (-not (Test-Path -Path $Path)) { return $null }
+    try
+    {
+        return (Get-Content -Path $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[WRN] Get-RelaxedITRun: ""$Path"" unreadable: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Send-RelaxedITRunReportAzLog
+{
+    <#
+    .SYNOPSIS
+        Reporter "azlog": run.json -> Azure Table ping. Same columns as before (action + patch counters).
+    .NOTES
+        Lives in RelaxedIT.Update on purpose and only uses RelaxedIT.AzLog.Run.Ping, which every AzLog version has:
+        after a partial self update (or a rollback) Update and AzLog can be on different versions.
+    #>
+    param (
+        [Parameter(Mandatory = $true)]$Run
+    )
+    # run.json "patch" field -> table column (only the fields that are there)
+    $columns = [ordered]@{
+        outdated = "patchOutdated"; ok = "patchOk"; busy = "patchBusy"; failed = "patchFailed"
+        engines = "patchEngines"; time = "patchTime"; exitCode = "patchExitCode"
+    }
+    $details = @{}
+    if ($Run.patch)
+    {
+        foreach ($p in $Run.patch.PSObject.Properties)
+        {
+            if (-not $columns.Contains($p.Name)) { continue }
+            $details[$columns[$p.Name]] = if ($p.Name -in @("engines", "time")) { [string]$p.Value } else { [int]$p.Value }
+        }
+    }
+    if ($details.Count -gt 0)
+    {
+        $null = RelaxedIT.AzLog.Run.Ping -action ([string]$Run.action) -Details $details
+    }
+    else
+    {
+        $null = RelaxedIT.AzLog.Run.Ping -action ([string]$Run.action)
+    }
+}
+
+# reporter name (relaxedit.json "reporters") -> function that gets the run object read from run.json
+$script:RelaxedITReporters = [ordered]@{
+    azlog = "Send-RelaxedITRunReportAzLog"
+}
+
+function Send-RelaxedITRunReport
+{
+    <#
+    .SYNOPSIS
+        Saves the current run to run.json and hands it (read back from the file) to every configured reporter.
+        Each reporter runs in its own step: a broken reporter never stops the task or the other reporters.
+    #>
+    param (
+        [string[]]$Reporters = @("azlog"),
+        [string]$Root = $script:RelaxedITRoot
+    )
+    $path = Save-RelaxedITRun -Root $Root
+    $run = if ($path) { Get-RelaxedITRun -Path $path } else { $null }
+    if ($null -eq $run) { return }
+    foreach ($name in $Reporters)
+    {
+        $cmd = $script:RelaxedITReporters[$name]
+        if (-not $cmd)
+        {
+            Write-RelaxedIT -logtext "[WRN] unknown reporter ""$name"" in relaxedit.json, known: $($script:RelaxedITReporters.Keys -join ', ')" -ForegroundColor Yellow
+            continue
+        }
+        $null = Invoke-RelaxedITStep "report $name ($($run.action))" { param($c, $r) & $c -Run $r } -ArgumentList @($cmd, $run)
+    }
+}
+
 function RelaxedIT.Update.Task
 {
     <#
     .SYNOPSIS
-        One task run. Every step has its own try/catch. Self update always runs first, so a client can repair
-        itself even when the 3rd party part is broken.
+        One task run. The steps come from Get-RelaxedITTaskStep, every step has its own try/catch.
+        Self update always runs first, so a client can repair itself even when the 3rd party part is broken.
     .DESCRIPTION
-        1. lock (no parallel runs)            5. due? (patchIntervalHours, default 8) else ping "Skip"
-        2. self update (every 72 h)           6. 3rd party patching in child process, waited for
-        3. self heal (ACL, bootstrap, task)   7. timestamp + ping "Done" ONLY on success, else ping "Error" -> retry next hour
-        4. resources + log cleanup (72 h)     8. driver updates with timeout
+        1. lock (no parallel runs)            5. due? (patchIntervalHours, default 8) else steps "notDue" + report "Skip"
+        2. steps "always": self update,       6. report "Start", 3rd party patching in child process, waited for
+           self heal, resources, log cleanup  7. timestamp + report "Done" ONLY on success, else "Error" -> retry next hour
+                                              8. steps "afterPatch" (driver updates with timeout)
+        Every run ends up in C:\ProgramData\RelaxedIT\run.json (due runs also in lastpatchrun.json).
+        Reporters (relaxedit.json "reporters", default azlog) only read run.json.
     .OUTPUTS
         [int] 0 = ok / nothing due, 1 = finished with errors, 2 = patching failed (see Get-RelaxedITTaskExitCode)
     #>
@@ -1127,23 +1412,20 @@ function RelaxedIT.Update.Task
     {
         $cfg = Get-RelaxedITClientConfig
         if ($maxhours -le 0) { $maxhours = [int]$cfg.patchIntervalHours }
+        $disabled = @($cfg.disabledSteps | Where-Object { $_ } | ForEach-Object { "$_" })
+        $reporters = @($cfg.reporters | Where-Object { $_ } | ForEach-Object { "$_" })
         Write-RelaxedIT -logtext "[START] RelaxedIT.Update.Task ring $($cfg.ring), patch every $maxhours h, self update every $($cfg.moduleUpdateHours) h"
 
-        $null = Invoke-RelaxedITStep "self update" { $null = RelaxedIT.Update.All -MaxHours ([int]$cfg.moduleUpdateHours) }
-        $null = Invoke-RelaxedITStep "self heal" { $null = Repair-RelaxedITInstallation }
-        $null = Invoke-RelaxedITStep "resources" {
-            $resStamp = Join-Path $script:RelaxedITRoot "Resources.json"
-            if (Compare-LastRun -LastrunTime $resStamp -maxHours ([int]$cfg.moduleUpdateHours))
-            {
-                $null = RelaxedIT.Resources.Install
-                $null = Install-RelaxedITAzLogPackage
-                Update-LastRunTime -LastrunTime $resStamp
-            }
+        $null = New-RelaxedITRun -Ring ([int]$cfg.ring)
+        $ctx = [pscustomobject]@{
+            Config               = $cfg
+            Root                 = $script:RelaxedITRoot
+            PatchTimeoutMinutes  = $PatchTimeoutMinutes
+            DriverTimeoutMinutes = $DriverTimeoutMinutes
         }
-        $null = Invoke-RelaxedITStep "log cleanup" {
-            $removed = Remove-RelaxedITOldLogs -Days 90
-            if ($removed -gt 0) { Write-RelaxedIT -logtext "[INF] removed $removed old log file(s)" }
-        }
+        $steps = Get-RelaxedITTaskStep
+
+        $null = Invoke-RelaxedITTaskPhase -Steps $steps -When "always" -Context $ctx -Disabled $disabled
 
         if ($writemode -gt 1)
         {
@@ -1153,68 +1435,71 @@ function RelaxedIT.Update.Task
 
         if (-not (Compare-LastRun -LastrunTime $LastrunTime -maxHours $maxhours))
         {
-            # user clicked "Ja" in the popup: patch only those apps now, do not wait for the 8 h run
-            $null = Invoke-RelaxedITStep "user requests" {
-                Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty
-                if (Test-RelaxedIT3rdPartyRequestPending)
-                {
-                    $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update -OnlyRequested" -TimeoutMinutes $PatchTimeoutMinutes `
-                        -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update -OnlyRequested"
-                }
-            }
+            $script:RelaxedITRun.due = $false
+            $null = Invoke-RelaxedITTaskPhase -Steps $steps -When "notDue" -Context $ctx -Disabled $disabled
             # light heartbeat: no Windows Update scan, no package lists
-            $null = Invoke-RelaxedITStep "ping skip" { $null = RelaxedIT.AzLog.Run.Ping -action "Skip" }
+            $script:RelaxedITRun.action = "Skip"
+            Send-RelaxedITRunReport -Reporters $reporters
             $code = Get-RelaxedITTaskExitCode -StepErrors $script:RelaxedITStepErrors
+            $script:RelaxedITRun.exitCode = $code
             Write-RelaxedIT -logtext "[END] not due, exit code $code"
             return $code
         }
-        $null = Invoke-RelaxedITStep "ping start" { $null = RelaxedIT.AzLog.Run.Ping -action "Start" }
 
-        $patchExit = Invoke-RelaxedITStep "3rd party patching" {
-            Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update" -TimeoutMinutes $PatchTimeoutMinutes `
-                -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update"
-        }
+        $script:RelaxedITRun.due = $true
+        $script:RelaxedITRun.action = "Start"
+        Send-RelaxedITRunReport -Reporters $reporters
+
+        $patchExit = Invoke-RelaxedITTaskPhase -Steps $steps -When "due" -Context $ctx -Disabled $disabled
         $patchExit = @($patchExit | Where-Object { $_ -is [int] }) | Select-Object -Last 1
         if ($null -eq $patchExit) { $patchExit = -2 } # step crashed before the child returned
 
         # what the child did (written by RelaxedIT.3rdParty.Update into state.json)
         $lastRun = Get-RelaxedIT3rdPartyLastRun
-        $details = @{}
         $failedApps = 0
+        $patch = [ordered]@{ exitCode = [int]$patchExit }
         if ($lastRun)
         {
             $failedApps = [int]$lastRun.failed
-            $details = @{
-                patchOutdated = [int]$lastRun.outdated; patchOk = [int]$lastRun.ok; patchBusy = [int]$lastRun.busy
-                patchFailed = $failedApps; patchEngines = [string]$lastRun.engines; patchTime = [string]$lastRun.time
-            }
+            $patch["outdated"] = [int]$lastRun.outdated
+            $patch["ok"] = [int]$lastRun.ok
+            $patch["busy"] = [int]$lastRun.busy
+            $patch["failed"] = $failedApps
+            $patch["engines"] = [string]$lastRun.engines
+            $patch["time"] = [string]$lastRun.time
         }
-        $details["patchExitCode"] = [int]$patchExit
+        $script:RelaxedITRun.patch = $patch
 
         if ($patchExit -eq 0)
         {
             Update-LastRunTime -LastrunTime $LastrunTime
-            $action = if ($failedApps -gt 0) { "DoneWithErrors" } else { "Done" }
-            $null = Invoke-RelaxedITStep "ping $action" { $null = RelaxedIT.AzLog.Run.Ping -action $action -Details $details }
+            $script:RelaxedITRun.action = if ($failedApps -gt 0) { "DoneWithErrors" } else { "Done" }
+            Send-RelaxedITRunReport -Reporters $reporters
             Write-RelaxedIT -logtext "[DONE] 3rd party patching finished ($failedApps app(s) failed), timestamp updated."
         }
         else
         {
             Write-RelaxedIT -logtext "[WRN] 3rd party patching failed (exit $patchExit). Timestamp NOT updated -> retry at next trigger." -ForegroundColor Yellow
-            $null = Invoke-RelaxedITStep "ping error" { $null = RelaxedIT.AzLog.Run.Ping -action "Error" -Details $details }
+            $script:RelaxedITRun.action = "Error"
+            Send-RelaxedITRunReport -Reporters $reporters
         }
 
-        $null = Invoke-RelaxedITStep "driver updates" {
-            $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.WindowsDrivers" -TimeoutMinutes $DriverTimeoutMinutes `
-                -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.WindowsDrivers"
-        }
+        $null = Invoke-RelaxedITTaskPhase -Steps $steps -When "afterPatch" -Context $ctx -Disabled $disabled
 
         $code = Get-RelaxedITTaskExitCode -PatchExitCode $patchExit -FailedApps $failedApps -StepErrors $script:RelaxedITStepErrors
+        $script:RelaxedITRun.exitCode = $code
         Write-RelaxedIT -logtext "[END] exit code $code (patch exit $patchExit, failed apps $failedApps, step errors $($script:RelaxedITStepErrors))"
         return $code
     }
     finally
     {
+        # final state of the run (end time, exit code, all steps) - reporters already got their copy
+        if ($script:RelaxedITRun)
+        {
+            $script:RelaxedITRun.end = (Get-Date).ToString("o")
+            try { $null = Save-RelaxedITRun } catch { Write-RelaxedIT -logtext "[WRN] run.json not written: $($_.Exception.Message)" }
+            $script:RelaxedITRun = $null
+        }
         try { $mutex.ReleaseMutex() } catch { }
         $mutex.Dispose()
     }
