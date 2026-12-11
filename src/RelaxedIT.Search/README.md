@@ -7,7 +7,7 @@ Extra-Modul: läuft unter PS 5.1 und pwsh 7, kommt über die Gallery, nicht auf 
 Install-Module RelaxedIT.Search -Scope CurrentUser
 
 # Start-Punkte einmal setzen (dauerhaft für deinen User)
-[Environment]::SetEnvironmentVariable("RelaxedIT_Brain", "C:\Users\me\OneDrive\ClaudeAI\brain.md", "User")
+[Environment]::SetEnvironmentVariable("RelaxedIT_Brain", "$env:OneDriveConsumer\ClaudeAI\brain.md", "User")
 [Environment]::SetEnvironmentVariable("RelaxedIT_Brain_firma", "D:\SharePoint\IT\brain.md", "User")
 
 Search-RelaxedText prusa -AsText                    # brain.md + alles, was verlinkt ist (Tiefe 2)
