@@ -30,6 +30,22 @@ The installer restarts itself elevated if needed, is safe to run again and ends 
 Check a client any time with `Import-Module RelaxedIT.Update; Test-RelaxedITInstallation`.
 How it works: [docs/spec-3rdparty-patching.md](docs/spec-3rdparty-patching.md)
 
+## Telemetry (opt-in, off by default)
+
+RelaxedIT sends nothing unless you switch it on. If you do, it sends one small message after each 3rd party patch run:
+a random install id (`C:\ProgramData\RelaxedIT\installid`), the module version, ring, PowerShell version, Windows build
+and the patch counters (outdated / ok / busy / failed). No computer name, no user name, no app list, no IP is stored.
+It only helps to plan releases (how many installs, which versions, how often patching works).
+
+```powershell
+Set-RelaxedITClientConfig -Telemetry on    # opt-in ("telemetry": true in relaxedit.json)
+Set-RelaxedITClientConfig -Telemetry off   # opt-out
+Test-RelaxedITTelemetry                     # live test: sends one event as app "relaxedit-test", shows the answer
+```
+
+`RELAXEDIT_TELEMETRY=0` (machine environment variable) always switches it off, whatever the config says.
+Sending is fire-and-forget with a 3 s timeout, errors are only logged: telemetry never stops or slows the patching.
+
 ## Tests
 
 ```powershell
