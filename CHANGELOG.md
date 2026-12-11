@@ -10,6 +10,17 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Added: opt-in telemetry (2026-12-11)
+
+- new reporter `telemetry` in `RelaxedIT.Update`: after each due patch run (`Done`, `DoneWithErrors`, `Error`) one event
+  `run` as app `relaxedit-3rdparty` goes to `https://api.relaxedit-telemetry.workers.dev/v1/event`.
+  Fire-and-forget, 3 s timeout, every error only logged (never a step error, never a retry).
+- off by default. `Set-RelaxedITClientConfig -Telemetry on|off` (`"telemetry"` in `relaxedit.json`, `"telemetryUrl"` to override),
+  `RELAXEDIT_TELEMETRY=0` always wins.
+- sends: random install id (`C:\ProgramData\RelaxedIT\installid`, `Get-RelaxedITInstallId`), version, ring, PowerShell version,
+  Windows build, patch counters. No computer name, no user. Exact payload: `Get-RelaxedITTelemetryPayload`.
+- `Test-RelaxedITTelemetry`: live test, sends one event as app `relaxedit-test` and shows status, answer and time.
+
 ### Added: RelaxedIT.Search, local search for a small LLM context (2026-12-07)
 
 - new extra module `RelaxedIT.Search` (PS 5.1 + pwsh 7, Gallery only, not installed on clients, not in the self update).
