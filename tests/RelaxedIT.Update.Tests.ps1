@@ -403,3 +403,57 @@ Describe "CurrentUser scope (reported, removed only by the user himself)" {
     }
 }
 
+
+Describe "Telemetry (opt-in, fire and forget)" {
+    BeforeEach {
+        $script:troot = Join-Path $script:tmp ("tele-" + [guid]::NewGuid())
+        New-Item -ItemType Directory -Path $script:troot -Force | Out-Null
+        $env:RELAXEDIT_TELEMETRY = $null
+    }
+    AfterEach { $env:RELAXEDIT_TELEMETRY = $null }
+
+    It "install id is a guid and stays the same" {
+        $a = Get-RelaxedITInstallId -Root $script:troot
+        $a | Should -Match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        Get-RelaxedITInstallId -Root $script:troot | Should -Be $a
+    }
+
+    It "off by default, on only with opt-in, RELAXEDIT_TELEMETRY=0 always wins" {
+        $cfg = Get-RelaxedITClientConfig -Path (Join-Path $script:troot "none.json")
+        Test-RelaxedITTelemetryEnabled -Config $cfg | Should -BeFalse
+        Set-RelaxedITClientConfig -Telemetry on -Path (Join-Path $script:troot "relaxedit.json")
+        $cfg = Get-RelaxedITClientConfig -Path (Join-Path $script:troot "relaxedit.json")
+        Test-RelaxedITTelemetryEnabled -Config $cfg | Should -BeTrue
+        $env:RELAXEDIT_TELEMETRY = "0"
+        Test-RelaxedITTelemetryEnabled -Config $cfg | Should -BeFalse
+    }
+
+    It "payload: app + event + counters, no computer name" {
+        $run = [pscustomobject]@{ version = "0.1.6"; ring = 1; action = "Done"; computer = "PC-SECRET"
+            patch = [pscustomobject]@{ outdated = 2; ok = 2; busy = 0; failed = 0; engines = "2/2"; time = "t"; exitCode = 0 } }
+        $p = Get-RelaxedITTelemetryPayload -Run $run -Root $script:troot
+        $p.app | Should -Be "relaxedit-3rdparty"
+        $p.event | Should -Be "run"
+        $p.appVersion | Should -Be "0.1.6"
+        $p.patch.ok | Should -Be 2
+        ($p | ConvertTo-Json -Depth 3) | Should -Not -Match "PC-SECRET"
+        $p.PSObject.Properties.Name | Should -Not -Contain "computer"
+    }
+
+    It "sends only finished runs and never throws" {
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { throw "offline" }
+        $run = [pscustomobject]@{ version = "0.1.6"; ring = 1; action = "Skip" }
+        { Send-RelaxedITRunReportTelemetry -Run $run -Url "http://x.invalid/v1/event" -Root $script:troot } | Should -Not -Throw
+        Should -Invoke -ModuleName RelaxedIT.Update Invoke-WebRequest -Times 0 -Exactly
+        $run.action = "Error"
+        { Send-RelaxedITRunReportTelemetry -Run $run -Url "http://x.invalid/v1/event" -Root $script:troot } | Should -Not -Throw
+        Should -Invoke -ModuleName RelaxedIT.Update Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $TimeoutSec -eq 3 }
+    }
+
+    It "Test-RelaxedITTelemetry reports the status without throwing" {
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { [pscustomobject]@{ StatusCode = 204; Content = "" } }
+        $r = Test-RelaxedITTelemetry -Url "http://x.invalid/v1/event" -Root $script:troot
+        $r.Ok | Should -BeTrue
+        ($r.Sent | ConvertFrom-Json).app | Should -Be "relaxedit-test"
+    }
+}
