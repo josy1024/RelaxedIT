@@ -1467,7 +1467,9 @@ function Send-RelaxedITRunReportAzLog
 }
 
 # endpoint of the RelaxedIT telemetry worker (telemetry/ in the repo). Empty = telemetry sends nothing.
-$script:RelaxedITTelemetryUrl = ""
+$script:RelaxedITTelemetryUrl = "https://api.relaxedit-telemetry.workers.dev/v1/event"
+# app name of the 3rd party patching run in the telemetry (see docs/spec-telemetry.md for the list of apps)
+$script:RelaxedITTelemetryApp = "relaxedit-3rdparty"
 $script:RelaxedITTelemetryActions = @("Done", "DoneWithErrors", "Error")
 
 function Get-RelaxedITInstallId
@@ -1512,7 +1514,8 @@ function Get-RelaxedITTelemetryPayload
 {
     <#
     .SYNOPSIS
-        The complete telemetry message for one run. Exactly this, nothing more, goes out (see docs/spec-telemetry.md).
+        The complete telemetry event for one finished patch run (event "run"). Exactly this, nothing more,
+        goes out (see docs/spec-telemetry.md).
     #>
     param (
         [Parameter(Mandatory = $true)]$Run,
@@ -1521,13 +1524,15 @@ function Get-RelaxedITTelemetryPayload
     $os = 0
     try { $os = [System.Environment]::OSVersion.Version.Build } catch { }
     $payload = [ordered]@{
-        v         = 1
-        installId = Get-RelaxedITInstallId -Root $Root
-        version   = [string]$Run.version
-        ring      = [int]$Run.ring
-        action    = [string]$Run.action
-        ps        = "$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
-        os        = [int]$os
+        v          = 1
+        installId  = Get-RelaxedITInstallId -Root $Root
+        app        = $script:RelaxedITTelemetryApp
+        appVersion = [string]$Run.version
+        event      = "run"
+        action     = [string]$Run.action
+        ring       = [int]$Run.ring
+        ps         = "$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
+        os         = [int]$os
     }
     if ($Run.patch)
     {

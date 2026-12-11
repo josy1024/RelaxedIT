@@ -4,14 +4,15 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
-# daily cleanup (runs older than RETENTION_DAYS)
+# daily cleanup (events older than RETENTION_DAYS)
 [triggers]
 crons = ["17 3 * * *"]
 
 [vars]
 RETENTION_DAYS = "400"
-MAX_RUNS_PER_INSTALL_PER_DAY = "30"
+MAX_EVENTS_PER_INSTALL_PER_DAY = "50"
 MAX_INSTALLS_PER_IP_PER_DAY = "10"
+ALLOWED_APPS = "relaxedit-3rdparty,relaxedit-update,praxisrecorder"
 # secrets (set in the dashboard or with "wrangler secret put"): STATS_TOKEN, IP_SALT
 
 [[d1_databases]]
