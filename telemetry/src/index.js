@@ -1,6 +1,7 @@
 // RelaxedIT telemetry endpoint (Cloudflare Worker + D1), for several apps (PowerShell modules, .NET apps, ...).
 //   POST /v1/event  one event: app started ("start") or a run finished ("run"). Fire and forget from the client.
 //   GET  /v1/stats  numbers per app for release planning, needs "Authorization: Bearer <STATS_TOKEN>"
+//   GET  /dashboard simple HTML dashboard (asks for the STATS_TOKEN, keeps it in the browser only)
 //   GET  /          short info text
 // Stores no IP, no hostname, no user. Unknown fields are dropped.
 // Location: only country + region from Cloudflare (request.cf), never the IP or the city.
@@ -161,6 +162,47 @@ async function handleEvent(request, env) {
   return new Response(null, { status: 204 });
 }
 
+
+// one static page, no framework: fetches /v1/stats with the token typed in by the user (kept in localStorage)
+const DASHBOARD = `<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RelaxedIT Telemetrie</title>
+<style>
+ body{font:14px/1.45 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
+ header{background:#1d2330;color:#fff;padding:12px 20px;display:flex;gap:12px;align-items:center}
+ header h1{font-size:16px;margin:0;flex:1} main{padding:16px 20px;max-width:1100px}
+ input,button{font:inherit;padding:5px 8px;border-radius:6px;border:1px solid #c5cad3}
+ button{background:#2f6fde;color:#fff;border-color:#2f6fde;cursor:pointer}
+ .tiles{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px}
+ .tile{background:#fff;border-radius:8px;padding:10px 14px;min-width:150px;box-shadow:0 1px 2px #0001}
+ .tile b{display:block;font-size:22px} .tile span{color:#5b6472;font-size:12px}
+ section{background:#fff;border-radius:8px;padding:12px 14px;margin-bottom:14px;box-shadow:0 1px 2px #0001}
+ h2{font-size:14px;margin:0 0 8px} table{border-collapse:collapse;width:100%} td,th{padding:4px 8px;text-align:left;border-bottom:1px solid #eef0f3}
+ th{color:#5b6472;font-weight:600;font-size:12px} td.n{text-align:right;font-variant-numeric:tabular-nums}
+ .bar{display:inline-block;height:10px;background:#2f6fde;border-radius:3px;vertical-align:middle}
+ .err{color:#b42318} small{color:#5b6472}
+</style></head><body>
+<header><h1>RelaxedIT Telemetrie</h1><input id="tok" type="password" placeholder="STATS_TOKEN" size="24"><button id="go">Laden</button></header>
+<main><div id="out"><small>Token eingeben und laden. Der Token bleibt nur in diesem Browser.</small></div></main>
+<script>
+const $=s=>document.querySelector(s), esc=v=>String(v??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function table(rows,cols,barCol){ if(!rows.length) return "<small>keine Daten</small>";
+ const max=barCol?Math.max(1,...rows.map(r=>+r[barCol]||0)):0;
+ return "<table><tr>"+cols.map(c=>"<th>"+esc(c[1])+"</th>").join("")+(barCol?"<th></th>":"")+"</tr>"+rows.map(r=>"<tr>"+cols.map(c=>"<td"+(typeof r[c[0]]==="number"?' class="n"':"")+">"+esc(r[c[0]])+"</td>").join("")+(barCol?'<td><span class="bar" style="width:'+Math.round(140*(+r[barCol]||0)/max)+'px"></span></td>':"")+"</tr>").join("")+"</table>"; }
+async function load(){ const t=$("#tok").value.trim(); if(!t) return; localStorage.setItem("relaxeditStatsToken",t);
+ const r=await fetch("/v1/stats",{headers:{Authorization:"Bearer "+t}});
+ if(!r.ok){ $("#out").innerHTML='<p class="err">Fehler '+r.status+(r.status===401?": Token falsch":"")+"</p>"; return; }
+ const s=await r.json();
+ let h='<div class="tiles"><div class="tile"><b>'+s.activeDevices30d+'</b><span>aktive Geräte (30 Tage)</span></div>'+
+  s.apps.map(a=>'<div class="tile"><b>'+a.activeInstalls30d+'</b><span>'+esc(a.app)+' aktiv 30d &middot; 7d: '+a.activeInstalls7d+' &middot; neu: '+a.newInstalls30d+'</span></div>').join("")+"</div>";
+ h+="<section><h2>Pro Tag und App (30 Tage)</h2>"+table(s.perDay.slice().reverse(),[["day","Tag"],["app","App"],["installs","Geräte"],["starts","Starts"],["runs","Läufe"],["errors","Fehler"],["withErrors","mit Fehlern"],["appsPatched","Apps gepatcht"],["appsFailed","Apps fehlgeschlagen"]],"installs")+"</section>";
+ h+="<section><h2>Versionen (aktiv 30 Tage)</h2>"+table(s.versions30d,[["app","App"],["version","Version"],["installs","Geräte"]],"installs")+"</section>";
+ h+="<section><h2>Länder (30 Tage)</h2>"+table(s.countries30d,[["country","Land"],["installs","Geräte"]],"installs")+"</section>";
+ h+="<small>Stand "+esc(s.generated)+"</small>"; $("#out").innerHTML=h; }
+$("#go").onclick=load; $("#tok").onkeydown=e=>{if(e.key==="Enter")load()};
+const saved=localStorage.getItem("relaxeditStatsToken"); if(saved){$("#tok").value=saved; load();}
+</script></body></html>`;
+
 function authorized(request, env) {
   const want = env.STATS_TOKEN;
   if (!want) return false;
@@ -217,6 +259,16 @@ export default {
       if (url.pathname === "/v1/stats") {
         if (!authorized(request, env)) return new Response("unauthorized", { status: 401 });
         return await handleStats(env);
+      }
+      if (url.pathname === "/dashboard") {
+        return new Response(DASHBOARD, {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+            "x-frame-options": "DENY",
+            "referrer-policy": "no-referrer",
+          },
+        });
       }
       if (url.pathname === "/") {
         return new Response(

@@ -1565,6 +1565,7 @@ function Send-RelaxedITRunReportTelemetry
     try
     {
         $body = Get-RelaxedITTelemetryPayload -Run $Run -Root $Root | ConvertTo-Json -Depth 3 -Compress
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
         $null = Invoke-WebRequest -Uri $Url -Method Post -Body $body -ContentType "application/json" -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
         Write-RelaxedIT -logtext "[INF] telemetry sent ($($Run.action))"
     }
@@ -1572,6 +1573,65 @@ function Send-RelaxedITRunReportTelemetry
     {
         Write-RelaxedIT -logtext "[INF] telemetry not sent (ignored): $($_.Exception.Message)"
     }
+}
+
+function Test-RelaxedITTelemetry
+{
+    <#
+    .SYNOPSIS
+        Live test of the telemetry endpoint: sends ONE event as app "relaxedit-test" (does not touch the real app
+        numbers) and shows status code, answer and time. Works without opt-in, it is a manual test.
+    .EXAMPLE
+        Test-RelaxedITTelemetry
+        Test-RelaxedITTelemetry -Url "http://localhost:8787/v1/event"
+    #>
+    param (
+        [string]$Url = $script:RelaxedITTelemetryUrl,
+        [int]$TimeoutSec = 10,
+        [string]$Root = $script:RelaxedITRoot
+    )
+    $installId = try { Get-RelaxedITInstallId -Root $Root } catch { [guid]::NewGuid().ToString() }
+    $version = $null
+    $mod = Get-Module RelaxedIT.Update
+    if ($mod) { $version = "" + ($mod | Sort-Object Version -Descending | Select-Object -First 1).Version }
+    $os = 0
+    try { $os = [System.Environment]::OSVersion.Version.Build } catch { }
+    $body = [ordered]@{
+        v          = 1
+        installId  = $installId
+        app        = "relaxedit-test"
+        appVersion = $version
+        event      = "start"
+        ps         = "$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
+        os         = [int]$os
+    } | ConvertTo-Json -Compress
+
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $status = 0
+    $answer = ""
+    try
+    {
+        $resp = Invoke-WebRequest -Uri $Url -Method Post -Body $body -ContentType "application/json" -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
+        $status = [int]$resp.StatusCode
+        $answer = "" + $resp.Content
+    }
+    catch
+    {
+        if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch { } }
+        $answer = $_.Exception.Message
+    }
+    $result = [pscustomobject]@{
+        Ok         = ($status -eq 204)
+        StatusCode = $status
+        Answer     = $answer
+        Ms         = [int]$watch.Elapsed.TotalMilliseconds
+        Url        = $Url
+        Sent       = $body
+    }
+    $color = if ($result.Ok) { "Green" } else { "Red" }
+    Write-RelaxedIT -logtext "[TEST] telemetry $Url -> $status in $($result.Ms) ms $answer" -ForegroundColor $color
+    return $result
 }
 
 # reporter name (relaxedit.json "reporters") -> function that gets the run object read from run.json
