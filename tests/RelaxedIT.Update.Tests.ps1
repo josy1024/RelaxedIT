@@ -10,11 +10,14 @@ BeforeAll {
     $script:tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("relaxedit-tests-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $script:tmp -Force | Out-Null
     $env:relaxedlog = Join-Path $script:tmp "test.log"
+    # telemetry is on by default: tests (and CI) must never send real events
+    $env:RELAXEDIT_TELEMETRY = "0"
 }
 
 AfterAll {
     Remove-Item -Path $script:tmp -Recurse -Force -ErrorAction SilentlyContinue
     $env:relaxedlog = $null
+    $env:RELAXEDIT_TELEMETRY = $null
 }
 
 Describe "Select-RelaxedITModuleVersion (ring delay)" {
@@ -410,7 +413,7 @@ Describe "Telemetry (opt-in, fire and forget)" {
         New-Item -ItemType Directory -Path $script:troot -Force | Out-Null
         $env:RELAXEDIT_TELEMETRY = $null
     }
-    AfterEach { $env:RELAXEDIT_TELEMETRY = $null }
+    AfterEach { $env:RELAXEDIT_TELEMETRY = "0" }
 
     It "install id is a guid and stays the same" {
         $a = Get-RelaxedITInstallId -Root $script:troot
