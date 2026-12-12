@@ -46,6 +46,44 @@ Test-RelaxedITTelemetry                     # live test: sends one event as app 
 `RELAXEDIT_TELEMETRY=0` (machine environment variable) always switches it off, whatever the config says.
 Sending is fire-and-forget with a 3 s timeout, errors are only logged: telemetry never stops or slows the patching.
 
+### Test telemetry
+
+`Test-RelaxedITTelemetry` sends exactly one `start` event right now, without opt-in, and returns `Ok`, `StatusCode`,
+`Answer`, `Ms` and the JSON it sent (`Sent`). `Ok` = the worker answered 204.
+
+```powershell
+Test-RelaxedITTelemetry                                            # app "relaxedit-test", version of the loaded module
+Test-RelaxedITTelemetry -App relaxedit-test -Version 0.1.6-beta    # pretend another version
+Test-RelaxedITTelemetry -App relaxedit-3rdparty -Version 0.1.6     # counts as a real install in the dashboard!
+Test-RelaxedITTelemetry -Url "http://localhost:8787/v1/event"      # local worker (wrangler dev)
+```
+
+* `-App`: a-z, 0-9 and `-`, 2-40 chars. The worker has a list of allowed apps (variable `ALLOWED_APPS`).
+  A name that is not on the list comes back as `400 app not allowed`, that is not a client bug.
+* `-Version`: like `1.2.3` or `1.2.3-beta`. Anything else is dropped by the worker, the event still counts, version stays empty.
+* Use `relaxedit-test` for experiments, so the real numbers (`relaxedit-3rdparty`) stay clean.
+* Result: dashboard `https://api.relaxedit-telemetry.workers.dev/dashboard` (token needed), table "per day and app".
+
+What sends what:
+
+* `RelaxedIT.Update.Task`: after each due patch run one `run` event (`Done`, `DoneWithErrors`, `Error`), only with opt-in.
+  Skipped runs (not due, other run active) send nothing.
+* `RelaxedIT.Update.All` (self update of the modules) sends **no** event of its own. A new version shows up in the
+  dashboard with the next patch run (`appVersion` of the `run` event).
+* `Test-RelaxedITTelemetry`: one `start` event, manual only.
+
+## Update RelaxedIT by hand
+
+```powershell
+Import-Module RelaxedIT.Update; RelaxedIT.Update.All     # admin shell, installs the newest version, removes old ones
+# then close this window and open a NEW pwsh / powershell
+Get-Module RelaxedIT* -ListAvailable | Select-Object Name, Version
+```
+
+Open a new shell instead of `Import-Module RelaxedIT.Update -Force`: `-Force` in the old session only reloads that one module,
+`RelaxedIT` (core) and the other modules it already loaded stay on the old version, plus old and new functions get mixed.
+A new process loads everything fresh. The scheduled task does the same: the patching always runs in a new pwsh process.
+
 ## Tests
 
 ```powershell

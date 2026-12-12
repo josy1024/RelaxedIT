@@ -10,6 +10,13 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Changed: Test-RelaxedITTelemetry -App -Version, README telemetry test and update (2026-12-12)
+
+- `Test-RelaxedITTelemetry -App <name> -Version <x.y.z>`: app name and version of the test event can be set.
+  Defaults stay as before (`relaxedit-test`, version of the loaded module). The log line shows app and version.
+- README: how to test telemetry, what sends which event (`RelaxedIT.Update.All` sends none), worker `ALLOWED_APPS`,
+  manual update with a new shell instead of `Import-Module -Force`.
+
 ### Added: Search-RelaxedCsv, examples and tests with traindata (2026-12-11)
 
 - `Search-RelaxedCsv` in `RelaxedIT.Search`: `-Id 42` (exact, column id or first column), `-Column first_name`

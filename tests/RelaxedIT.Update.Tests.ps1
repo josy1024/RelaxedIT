@@ -456,4 +456,12 @@ Describe "Telemetry (opt-in, fire and forget)" {
         $r.Ok | Should -BeTrue
         ($r.Sent | ConvertFrom-Json).app | Should -Be "relaxedit-test"
     }
+
+    It "Test-RelaxedITTelemetry takes -App and -Version" {
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { [pscustomobject]@{ StatusCode = 204; Content = "" } }
+        $r = Test-RelaxedITTelemetry -App "RelaxedIT-3rdParty" -Version "0.1.6" -Url "http://x.invalid/v1/event" -Root $script:troot
+        $sent = $r.Sent | ConvertFrom-Json
+        $sent.app | Should -Be "relaxedit-3rdparty"
+        $sent.appVersion | Should -Be "0.1.6"
+    }
 }

@@ -1346,9 +1346,12 @@ function New-RelaxedITRun
     param (
         [int]$Ring = 1
     )
-    $version = $null
-    $mod = Get-Module RelaxedIT.Update
-    if ($mod) { $version = "" + ($mod | Sort-Object Version -Descending | Select-Object -First 1).Version }
+    $version = $Version
+    if (-not $version)
+    {
+        $mod = Get-Module RelaxedIT.Update
+        if ($mod) { $version = "" + ($mod | Sort-Object Version -Descending | Select-Object -First 1).Version }
+    }
     $script:RelaxedITRun = [ordered]@{
         schemaVersion = $script:RelaxedITRunSchemaVersion
         computer      = [System.Environment]::MachineName
@@ -1579,27 +1582,39 @@ function Test-RelaxedITTelemetry
 {
     <#
     .SYNOPSIS
-        Live test of the telemetry endpoint: sends ONE event as app "relaxedit-test" (does not touch the real app
-        numbers) and shows status code, answer and time. Works without opt-in, it is a manual test.
+        Live test of the telemetry endpoint: sends ONE event (default app "relaxedit-test", so the real app
+        numbers stay clean) and shows status code, answer and time. Works without opt-in, it is a manual test.
+    .PARAMETER App
+        App name in the event. Default "relaxedit-test". Allowed: a-z 0-9 and -, 2-40 chars.
+        The worker can limit the names (variable ALLOWED_APPS), then a free name comes back as 400 "app not allowed".
+    .PARAMETER Version
+        appVersion in the event. Default: version of the loaded RelaxedIT.Update module.
+        Format like 1.2.3 or 1.2.3-beta, the worker drops anything else (event is still counted, version empty).
     .EXAMPLE
         Test-RelaxedITTelemetry
+        Test-RelaxedITTelemetry -App relaxedit-3rdparty -Version 0.1.6
         Test-RelaxedITTelemetry -Url "http://localhost:8787/v1/event"
     #>
     param (
+        [string]$App = "relaxedit-test",
+        [string]$Version,
         [string]$Url = $script:RelaxedITTelemetryUrl,
         [int]$TimeoutSec = 10,
         [string]$Root = $script:RelaxedITRoot
     )
     $installId = try { Get-RelaxedITInstallId -Root $Root } catch { [guid]::NewGuid().ToString() }
-    $version = $null
-    $mod = Get-Module RelaxedIT.Update
-    if ($mod) { $version = "" + ($mod | Sort-Object Version -Descending | Select-Object -First 1).Version }
+    $version = $Version
+    if (-not $version)
+    {
+        $mod = Get-Module RelaxedIT.Update
+        if ($mod) { $version = "" + ($mod | Sort-Object Version -Descending | Select-Object -First 1).Version }
+    }
     $os = 0
     try { $os = [System.Environment]::OSVersion.Version.Build } catch { }
     $body = [ordered]@{
         v          = 1
         installId  = $installId
-        app        = "relaxedit-test"
+        app        = $App.ToLower()
         appVersion = $version
         event      = "start"
         ps         = "$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
@@ -1630,7 +1645,7 @@ function Test-RelaxedITTelemetry
         Sent       = $body
     }
     $color = if ($result.Ok) { "Green" } else { "Red" }
-    Write-RelaxedIT -logtext "[TEST] telemetry $Url -> $status in $($result.Ms) ms $answer" -ForegroundColor $color
+    Write-RelaxedIT -logtext "[TEST] telemetry $Url app $($App.ToLower()) $version -> $status in $($result.Ms) ms $answer" -ForegroundColor $color
     return $result
 }
 
