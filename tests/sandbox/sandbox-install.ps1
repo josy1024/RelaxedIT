@@ -40,12 +40,16 @@ if ($Source -eq "Local")
 }
 
 # --- one click install (as a file, ring 0)
-$install = Start-Process -FilePath powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$repo\install.ps1`" -Ring 0" -Wait -PassThru -NoNewWindow
+$install = Start-Process -FilePath powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$repo\install.ps1`" -Ring 0 -NoTelemetry" -Wait -PassThru -NoNewWindow
 Add-Result "install.ps1 exit code" ($install.ExitCode -eq 0) "rc $($install.ExitCode)"
 
 # --- installer must be idempotent
 $again = Start-Process -FilePath powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$repo\install.ps1`"" -Wait -PassThru -NoNewWindow
 Add-Result "install.ps1 second run (idempotent)" ($again.ExitCode -eq 0) "rc $($again.ExitCode)"
+# sandbox runs must not show up as real installs; the second run without -NoTelemetry keeps the explicit off
+$cfgFile = Join-Path $env:ProgramData "RelaxedIT\relaxedit.json"
+$tele = if (Test-Path $cfgFile) { (Get-Content $cfgFile -Raw | ConvertFrom-Json).telemetry } else { $null }
+Add-Result "install.ps1 -NoTelemetry kept" ($tele -eq $false) "telemetry=$tele"
 
 # --- smoke test
 Import-Module RelaxedIT -Force

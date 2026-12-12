@@ -26,25 +26,79 @@ Admin / test PC (ring 0, gets new RelaxedIT releases immediately; default ring 1
 & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://raw.githubusercontent.com/josy1024/RelaxedIT/refs/heads/main/install.ps1'))) -Ring 0
 ```
 
+Without telemetry: add `-NoTelemetry` (same way as `-Ring 0`), see [Telemetry](#telemetry-on-by-default-opt-out).
+
 The installer restarts itself elevated if needed, is safe to run again and ends with a smoke test.
 Check a client any time with `Import-Module RelaxedIT.Update; Test-RelaxedITInstallation`.
 How it works: [docs/spec-3rdparty-patching.md](docs/spec-3rdparty-patching.md)
 
-## Telemetry (opt-in, off by default)
+## Telemetry (on by default, opt-out)
 
-RelaxedIT sends nothing unless you switch it on. If you do, it sends one small message after each 3rd party patch run:
-a random install id (`C:\ProgramData\RelaxedIT\installid`), the module version, ring, PowerShell version, Windows build
-and the patch counters (outdated / ok / busy / failed). No computer name, no user name, no app list, no IP is stored.
-It only helps to plan releases (how many installs, which versions, how often patching works).
+From v0.1.6 on, telemetry is ON unless you switch it off. Also on existing clients after their self update,
+when `relaxedit.json` has no `"telemetry"` value. A value you set yourself stays as it is.
+
+What goes out, one small message after each due 3rd party patch run (every 8 h):
+
+* a random install id (`C:\ProgramData\RelaxedIT\installid`), nothing that points back to the PC
+* module version, ring, PowerShell version, Windows build
+* patch counters (outdated / ok / busy / failed / engines)
+* once after a self update: did it work (`selfUpdateOk` / `selfUpdateFailed`)
+
+No computer name, no user name, no app list. The worker stores no IP, only country + region.
+Exact payload: `Get-RelaxedITTelemetryPayload`. It only helps to plan releases and to see when clients get stuck
+(how many installs, which versions, does patching and self update work).
+
+Switch off (any one is enough):
 
 ```powershell
-Set-RelaxedITClientConfig -Telemetry on    # opt-in ("telemetry": true in relaxedit.json)
-Set-RelaxedITClientConfig -Telemetry off   # opt-out
-Test-RelaxedITTelemetry                     # live test: sends one event as app "relaxedit-test", shows the answer
+Set-RelaxedITClientConfig -Telemetry off   # "telemetry": false in C:\ProgramData\RelaxedIT\relaxedit.json
+Set-RelaxedITClientConfig -Telemetry on    # back on
+[Environment]::SetEnvironmentVariable("RELAXEDIT_TELEMETRY", "0", "Machine")   # always wins, e.g. via GPO
 ```
 
-`RELAXEDIT_TELEMETRY=0` (machine environment variable) always switches it off, whatever the config says.
+Or at install time with `-NoTelemetry`. The task log shows the state in every `[START]` line.
 Sending is fire-and-forget with a 3 s timeout, errors are only logged: telemetry never stops or slows the patching.
+
+### Test telemetry
+
+`Test-RelaxedITTelemetry` sends exactly one `start` event right now (also when telemetry is off, it is a manual test)
+and returns `Ok`, `StatusCode`, `Answer`, `Ms`, `Worker` (version of the live worker) and the JSON it sent (`Sent`).
+`Ok` = the worker answered 204.
+
+```powershell
+Test-RelaxedITTelemetry                                            # app "relaxedit-test", version of the loaded module
+Test-RelaxedITTelemetry -App relaxedit-test -Version 0.1.6-beta    # pretend another version
+Test-RelaxedITTelemetry -App relaxedit-3rdparty -Version 0.1.6     # counts as a real install in the dashboard!
+Test-RelaxedITTelemetry -Url "http://localhost:8787/v1/event"      # local worker (wrangler dev)
+```
+
+* `-App`: a-z, 0-9 and `-`, 2-40 chars. The worker has a list of allowed apps (variable `ALLOWED_APPS`).
+  A name that is not on the list comes back as `400 app not allowed`, that is not a client bug.
+* `-Version`: like `1.2.3` or `1.2.3-beta`. Anything else is dropped by the worker, the event still counts, version stays empty.
+* Use `relaxedit-test` for experiments, so the real numbers (`relaxedit-3rdparty`) stay clean.
+* Result: dashboard `https://api.relaxedit-telemetry.workers.dev/dashboard` (token needed), table "per day and app".
+  The tiles "still" (no event for 3+ days) and "alte Version" (7+ days behind the newest version) show clients that need a look.
+
+What sends what:
+
+* `RelaxedIT.Update.Task`: after each due patch run one `run` event (`Done`, `DoneWithErrors`, `Error`), unless switched off.
+  Skipped runs (not due, other run active) send nothing.
+* `RelaxedIT.Update.All` (self update of the modules) sends **no** event of its own. It notes ok/failed in
+  `C:\ProgramData\RelaxedIT\selfupdate.json`, the next `run` event takes it along (counter `selfUpdateOk` /
+  `selfUpdateFailed`) and deletes the file. The new version shows up with that same event (`appVersion`).
+* `Test-RelaxedITTelemetry`: one `start` event, manual only.
+
+## Update RelaxedIT by hand
+
+```powershell
+Import-Module RelaxedIT.Update; RelaxedIT.Update.All     # admin shell, installs the newest version, removes old ones
+# then close this window and open a NEW pwsh / powershell
+Get-Module RelaxedIT* -ListAvailable | Select-Object Name, Version
+```
+
+Open a new shell instead of `Import-Module RelaxedIT.Update -Force`: `-Force` in the old session only reloads that one module,
+`RelaxedIT` (core) and the other modules it already loaded stay on the old version, plus old and new functions get mixed.
+A new process loads everything fresh. The scheduled task does the same: the patching always runs in a new pwsh process.
 
 ## Tests
 
