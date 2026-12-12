@@ -10,6 +10,15 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Added: Search-RelaxedCsv, examples and tests with traindata (2026-12-11)
+
+- `Search-RelaxedCsv` in `RelaxedIT.Search`: `-Id 42` (exact, column id or first column), `-Column first_name`
+  (only that column, `-Exact` for the whole cell) or full text over the row. File or folder, `$env:RelaxedIT_Csv` as default,
+  delimiter `,` `;` or tab detected from the header. `-AsText` gives header + matching raw lines, capped at `-MaxRows`/`-MaxChars`,
+  and lands in the context like `Search-RelaxedText`.
+- `traindata/` (mock people + software CSV), `docs/RelaxedIT.Search-Beispiele.md` with real output,
+  `tests/RelaxedIT.Search.Csv.Tests.ps1`.
+
 ### Added: opt-in telemetry (2026-12-11)
 
 - new reporter `telemetry` in `RelaxedIT.Update`: after each due patch run (`Done`, `DoneWithErrors`, `Error`) one event

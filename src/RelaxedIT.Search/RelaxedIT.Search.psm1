@@ -453,6 +453,167 @@ function Find-RelaxedCommand
     return $result
 }
 
+function Search-RelaxedCsv
+{
+    <#
+    .SYNOPSIS
+        Searches CSV files locally and returns only the matching rows (by id, by one column or full text).
+
+    .DESCRIPTION
+        Three ways to search, all case insensitive:
+          * -Id 42             exact match in the column "id" (no such column: the first column)
+          * -Column first_name  only this column ("contains", with -Exact the whole cell)
+          * nothing of both     full text over the whole row
+        -Path is a CSV file or a folder (all *.csv below it). Without -Path: $env:RelaxedIT_Csv.
+        Delimiter is detected from the header (, ; or tab), -Delimiter overrides it. UTF-8 with or without BOM.
+        Without -AsText you get the rows as objects (like Import-Csv), with -AsText a compact block:
+        header + matching raw lines per file, capped at -MaxRows and -MaxChars. Ready for an LLM.
+        Like Search-RelaxedText the search is stored in the context (Show-RelaxedContext / RelaxedIT.Explain).
+
+    .EXAMPLE
+        Search-RelaxedCsv -Id 42 -Path .\traindata\MOCK_DATA.csv -AsText
+    .EXAMPLE
+        Search-RelaxedCsv iorgos -Column first_name -Path .\traindata\MOCK_DATA.csv
+    .EXAMPLE
+        Search-RelaxedCsv zoombox -Path .\traindata -AsText      # full text, every CSV in the folder
+    #>
+    [CmdletBinding()]
+    param (
+        # text to look for (or); with -Id it is not needed
+        [Parameter(Position = 0)]
+        [string[]]$Pattern = @(),
+
+        # CSV file or folder; default $env:RelaxedIT_Csv
+        [string]$Path,
+
+        # exact match in column "id" (or the first column)
+        [string[]]$Id,
+
+        # search only this column (name from the header)
+        [string]$Column,
+
+        # whole cell must match (default: contains)
+        [switch]$Exact,
+
+        [string]$Delimiter,
+
+        [int]$MaxRows = 20,
+
+        [int]$MaxChars = 6000,
+
+        [switch]$AsText,
+
+        [switch]$NoSave
+    )
+
+    if (-not $Path) { $Path = $env:RelaxedIT_Csv }
+    if (-not $Path) { throw "No CSV: use -Path or set `$env:RelaxedIT_Csv (file or folder)." }
+    if (-not (Test-Path -LiteralPath $Path)) { throw "CSV not found: $Path" }
+    if (-not $Id -and $Pattern.Count -eq 0) { throw "Nothing to search: give a pattern or -Id." }
+    $source = (Resolve-Path -LiteralPath $Path).ProviderPath
+    if (Test-Path -LiteralPath $source -PathType Leaf) { $csvFiles = @($source) }
+    else { $csvFiles = @(Get-ChildItem -LiteralPath $source -Recurse -File -Filter *.csv | Sort-Object FullName | ForEach-Object { $_.FullName }) }
+
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $all = [System.Collections.Generic.List[object]]::new()      # matching rows (objects)
+    $perFile = [System.Collections.Generic.List[object]]::new()  # @{ File; Header; Lines; Count }
+    $mode = "Volltext"
+    if ($Id) { $mode = "Id" } elseif ($Column) { $mode = "Spalte $Column" }
+
+    foreach ($file in $csvFiles)
+    {
+        $lines = @([System.IO.File]::ReadAllLines($file, $utf8) | Where-Object { $_.Trim() })
+        if ($lines.Count -lt 2) { continue }
+        $header = $lines[0]
+        $d = $Delimiter
+        if (-not $d)
+        {
+            $d = ","
+            if (($header.Split(';').Count) -gt ($header.Split(',').Count)) { $d = ";" }
+            if (($header.Split("`t").Count) -gt ($header.Split($d).Count)) { $d = "`t" }
+        }
+        $rows = @($lines | ConvertFrom-Csv -Delimiter $d)
+        $names = @($rows[0].PSObject.Properties | ForEach-Object { $_.Name })
+        # one row per line: raw line i+1 belongs to row i (no line breaks inside quoted cells)
+        $rawOk = ($rows.Count -eq $lines.Count - 1)
+
+        $col = $null
+        if ($Id) { $col = $names[0]; if ($names -contains "id") { $col = "id" } }
+        elseif ($Column)
+        {
+            $col = @($names | Where-Object { $_ -eq $Column }) | Select-Object -First 1
+            if (-not $col) { Write-Verbose "column '$Column' not in $file ($($names -join ', '))"; continue }
+        }
+
+        $hitLines = [System.Collections.Generic.List[string]]::new()
+        $count = 0
+        for ($i = 0; $i -lt $rows.Count; $i++)
+        {
+            $row = $rows[$i]
+            $hit = $false
+            if ($Id)
+            {
+                $hit = @($Id | Where-Object { [string]::Equals(("" + $row.$col).Trim(), $_, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+            }
+            else
+            {
+                if ($col) { $cells = @("" + $row.$col) } else { $cells = @($row.PSObject.Properties | ForEach-Object { "" + $_.Value }) }
+                foreach ($p in $Pattern)
+                {
+                    foreach ($c in $cells)
+                    {
+                        if ($Exact) { $hit = [string]::Equals($c.Trim(), $p, [System.StringComparison]::OrdinalIgnoreCase) }
+                        else { $hit = $c.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }
+                        if ($hit) { break }
+                    }
+                    if ($hit) { break }
+                }
+            }
+            if (-not $hit) { continue }
+            $count++
+            $all.Add($row)
+            if ($hitLines.Count -lt $MaxRows)
+            {
+                if ($rawOk) { $hitLines.Add($lines[$i + 1]) }
+                else { $hitLines.Add((@($names | ForEach-Object { "" + $row.$_ }) -join $d)) }
+            }
+        }
+        if ($count -gt 0) { $perFile.Add([pscustomobject]@{ File = $file; Header = $header; Lines = $hitLines; Count = $count }) }
+    }
+
+    $what = @($Pattern)
+    if ($Id) { $what = @($Id | ForEach-Object { "id=$_" }) }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine(("# Search-RelaxedCsv ""{0}"" | {1} Zeilen in {2} Dateien | Quelle: {3} ({4})" -f ($what -join '", "'), $all.Count, $perFile.Count, $source, $mode))
+    foreach ($f in $perFile)
+    {
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("## " + (Split-Path -Leaf $f.File))
+        [void]$sb.AppendLine($f.Header)
+        foreach ($l in $f.Lines) { [void]$sb.AppendLine($l) }
+        if ($f.Count -gt $f.Lines.Count) { [void]$sb.AppendLine("(+$($f.Count - $f.Lines.Count) weitere Zeilen, -MaxRows)") }
+    }
+    $text = $sb.ToString()
+    if ($text.Length -gt $MaxChars) { $text = $text.Substring(0, $MaxChars) + "`n... gekürzt bei $MaxChars Zeichen (-MaxChars oder enger suchen)`n" }
+
+    if (-not $NoSave)
+    {
+        Add-RelaxedContext -Entry ([pscustomobject]@{
+                Time    = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                Command = "Search-RelaxedCsv"
+                Pattern = $what
+                Source  = $source
+                Mode    = $mode
+                Files   = $perFile.Count
+                Hits    = @($perFile | ForEach-Object { $f = $_; $f.Lines | ForEach-Object { [pscustomobject]@{ File = $f.File; Line = 0; Text = $_ } } })
+                Text    = $text
+            })
+    }
+
+    if ($AsText) { return $text }
+    return $all.ToArray()
+}
+
 function Show-RelaxedContext
 {
     <#

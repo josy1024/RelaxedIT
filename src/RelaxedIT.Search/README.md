@@ -17,6 +17,10 @@ RelaxedIT.Explain                                   # letzte Suche nochmal zeige
 
 Find-RelaxedCommand search -AsText                  # Befehle in Name, Hilfe und Parametern finden
 Find-RelaxedCommand csv -Module *                   # alle Module, dauert länger
+
+Search-RelaxedCsv -Id 42 -Path .\traindata -AsText              # exakt nach id
+Search-RelaxedCsv kim -Column first_name -Path .\traindata       # nur eine Spalte
+Search-RelaxedCsv zoombox -Path .\traindata -AsText              # Volltext, ganze Zeile
 ```
 
 * Datei als Start: folgt `[text](x.md)` und `[[x]]` bis `-Depth` (Default 2). Web-Links werden ignoriert.
@@ -27,4 +31,6 @@ Find-RelaxedCommand csv -Module *                   # alle Module, dauert länge
 * Find-RelaxedCommand sucht in Name, Synopsis, Beschreibung und Parametern (Name zählt am meisten). Default sind RelaxedIT*-Module, auch installierte, die noch nicht geladen sind. Landet ebenfalls im Kontext.
 * Nur lesen, kein Index, keine Datenbank.
 
-Geplant: Search-RelaxedCsv, Search-RelaxedJson.
+* Search-RelaxedCsv: `-Id` (exakt, Spalte id oder erste Spalte), `-Column` (nur diese Spalte, `-Exact` ganze Zelle) oder Volltext. Trennzeichen `,` `;` Tab automatisch. `-AsText` = Kopfzeile + Rohzeilen, gekappt bei `-MaxRows`/`-MaxChars`. Beispiele mit Ausgabe: [docs/RelaxedIT.Search-Beispiele.md](../../docs/RelaxedIT.Search-Beispiele.md).
+
+Geplant: Search-RelaxedJson.

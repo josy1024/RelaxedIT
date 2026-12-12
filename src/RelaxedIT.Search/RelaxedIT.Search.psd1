@@ -21,6 +21,7 @@ PowerShellVersion = '5.1'
 FunctionsToExport = 'Add-RelaxedContext',
                'Find-RelaxedCommand',
                'Get-RelaxedContextPath',
+               'Search-RelaxedCsv',
                'Search-RelaxedText',
                'Show-RelaxedContext'
 
