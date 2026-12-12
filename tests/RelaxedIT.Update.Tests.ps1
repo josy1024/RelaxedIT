@@ -418,11 +418,18 @@ Describe "Telemetry (opt-in, fire and forget)" {
         Get-RelaxedITInstallId -Root $script:troot | Should -Be $a
     }
 
-    It "off by default, on only with opt-in, RELAXEDIT_TELEMETRY=0 always wins" {
+    It "on by default, explicit off stays off, RELAXEDIT_TELEMETRY=0 always wins" {
         $cfg = Get-RelaxedITClientConfig -Path (Join-Path $script:troot "none.json")
-        Test-RelaxedITTelemetryEnabled -Config $cfg | Should -BeFalse
-        Set-RelaxedITClientConfig -Telemetry on -Path (Join-Path $script:troot "relaxedit.json")
-        $cfg = Get-RelaxedITClientConfig -Path (Join-Path $script:troot "relaxedit.json")
+        Test-RelaxedITTelemetryEnabled -Config $cfg | Should -BeTrue
+        $path = Join-Path $script:troot "relaxedit.json"
+        Set-RelaxedITClientConfig -Ring 0 -Path $path
+        Test-RelaxedITTelemetryEnabled -Config (Get-RelaxedITClientConfig -Path $path) | Should -BeTrue
+        Set-RelaxedITClientConfig -Telemetry off -Path $path
+        Test-RelaxedITTelemetryEnabled -Config (Get-RelaxedITClientConfig -Path $path) | Should -BeFalse
+        Set-RelaxedITClientConfig -Ring 1 -Path $path
+        Test-RelaxedITTelemetryEnabled -Config (Get-RelaxedITClientConfig -Path $path) | Should -BeFalse
+        Set-RelaxedITClientConfig -Telemetry on -Path $path
+        $cfg = Get-RelaxedITClientConfig -Path $path
         Test-RelaxedITTelemetryEnabled -Config $cfg | Should -BeTrue
         $env:RELAXEDIT_TELEMETRY = "0"
         Test-RelaxedITTelemetryEnabled -Config $cfg | Should -BeFalse
@@ -457,11 +464,39 @@ Describe "Telemetry (opt-in, fire and forget)" {
         ($r.Sent | ConvertFrom-Json).app | Should -Be "relaxedit-test"
     }
 
+    It "self update result goes out once as counter and is deleted after sending" {
+        Set-RelaxedITSelfUpdateResult -Ok $false -Root $script:troot
+        $run = [pscustomobject]@{ version = "0.1.6"; ring = 1; action = "Done" }
+        (Get-RelaxedITTelemetryPayload -Run $run -Root $script:troot).counters.selfUpdateFailed | Should -Be 1
+        Set-RelaxedITSelfUpdateResult -Ok $true -Root $script:troot
+        $p = Get-RelaxedITTelemetryPayload -Run $run -Root $script:troot
+        $p.counters.selfUpdateOk | Should -Be 1
+        $p.counters.Contains("selfUpdateFailed") | Should -BeFalse
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { [pscustomobject]@{ StatusCode = 204; Content = "" } }
+        Send-RelaxedITRunReportTelemetry -Run $run -Url "http://x.invalid/v1/event" -Root $script:troot
+        Join-Path $script:troot "selfupdate.json" | Should -Not -Exist
+        (Get-RelaxedITTelemetryPayload -Run $run -Root $script:troot).PSObject.Properties.Name | Should -Not -Contain "counters"
+    }
+
+    It "self update result stays when sending fails" {
+        Set-RelaxedITSelfUpdateResult -Ok $true -Root $script:troot
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { throw "offline" }
+        $run = [pscustomobject]@{ version = "0.1.6"; ring = 1; action = "Done" }
+        Send-RelaxedITRunReportTelemetry -Run $run -Url "http://x.invalid/v1/event" -Root $script:troot
+        Join-Path $script:troot "selfupdate.json" | Should -Exist
+    }
+
     It "Test-RelaxedITTelemetry takes -App and -Version" {
         Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { [pscustomobject]@{ StatusCode = 204; Content = "" } }
         $r = Test-RelaxedITTelemetry -App "RelaxedIT-3rdParty" -Version "0.1.6" -Url "http://x.invalid/v1/event" -Root $script:troot
         $sent = $r.Sent | ConvertFrom-Json
         $sent.app | Should -Be "relaxedit-3rdparty"
         $sent.appVersion | Should -Be "0.1.6"
+    }
+
+    It "Test-RelaxedITTelemetry shows the worker version from the answer" {
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest {
+            [pscustomobject]@{ StatusCode = 204; Content = ""; Headers = @{ "x-relaxedit-worker" = "1.1.0" } } }
+        (Test-RelaxedITTelemetry -Url "http://x.invalid/v1/event" -Root $script:troot).Worker | Should -Be "1.1.0"
     }
 }

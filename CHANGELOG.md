@@ -10,6 +10,16 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Changed: telemetry on by default (opt-out), self update result in telemetry (2026-12-12)
+
+- telemetry is now ON when `relaxedit.json` has no `"telemetry"` value, also on existing clients after the self update.
+  An explicit `"telemetry": false` (`Set-RelaxedITClientConfig -Telemetry off`) and `RELAXEDIT_TELEMETRY=0` keep it off.
+- `install.ps1 -NoTelemetry`, the installer and every task `[START]` log line show the telemetry state.
+- `RelaxedIT.Update.All` notes ok/failed in `selfupdate.json` (`Set-RelaxedITSelfUpdateResult`), the next `run` event
+  sends it as counter `selfUpdateOk` / `selfUpdateFailed` and deletes the file (stays when sending fails).
+- `Test-RelaxedITTelemetry` shows the worker version (`Worker`, header `x-relaxedit-worker`) and the worker's answer
+  text on errors (pwsh 7), e.g. `bad field: app not allowed`.
+
 ### Changed: Test-RelaxedITTelemetry -App -Version, README telemetry test and update (2026-12-12)
 
 - `Test-RelaxedITTelemetry -App <name> -Version <x.y.z>`: app name and version of the test event can be set.

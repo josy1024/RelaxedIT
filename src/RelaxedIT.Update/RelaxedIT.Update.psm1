@@ -73,8 +73,9 @@ function Get-RelaxedITClientConfig
         patchIntervalHours how often 3rd party apps get patched (default 8)
         disabledSteps      task steps to skip by name, e.g. ["driver updates"] (see Get-RelaxedITTaskStep, default none)
         reporters          where a run gets reported, read from run.json (see Send-RelaxedITRunReport, default ["azlog"])
-        telemetry          opt-in anonymous usage numbers (random install id, version, patch counters), default false
-                           env RELAXEDIT_TELEMETRY=0 (machine level) always switches it off, see docs/spec-telemetry.md
+        telemetry          anonymous usage numbers (random install id, version, patch counters), default true (opt-out).
+                           Only an explicit false switches it off: Set-RelaxedITClientConfig -Telemetry off,
+                           or env RELAXEDIT_TELEMETRY=0 (machine level), which always wins
         telemetryUrl       endpoint for telemetry (default: the RelaxedIT Cloudflare worker)
     #>
     [CmdletBinding()]
@@ -89,7 +90,7 @@ function Get-RelaxedITClientConfig
         patchIntervalHours = 8
         disabledSteps      = @()
         reporters          = @("azlog")
-        telemetry          = $false
+        telemetry          = $true
         telemetryUrl       = $script:RelaxedITTelemetryUrl
     }
 
@@ -116,7 +117,7 @@ function Set-RelaxedITClientConfig
     <#
     .SYNOPSIS
         Writes single values to relaxedit.json, keeps the rest. Example: Set-RelaxedITClientConfig -Ring 0
-        Telemetry opt-in / opt-out: Set-RelaxedITClientConfig -Telemetry on|off
+        Telemetry (on by default) switch off / on again: Set-RelaxedITClientConfig -Telemetry off|on
     #>
     [CmdletBinding()]
     param (
@@ -646,7 +647,9 @@ function RelaxedIT.Update.All
         return $true
     }
 
-    $ok = Update-RelaxedITModuleAndRemoveOld -Scope $Scope
+    $ok = $false
+    try { $ok = Update-RelaxedITModuleAndRemoveOld -Scope $Scope }
+    finally { Set-RelaxedITSelfUpdateResult -Ok ([bool]$ok) }
     if ($ok)
     {
         Update-LastRunTime -LastrunTime $LastrunTime
@@ -1346,12 +1349,9 @@ function New-RelaxedITRun
     param (
         [int]$Ring = 1
     )
-    $version = $Version
-    if (-not $version)
-    {
-        $mod = Get-Module RelaxedIT.Update
-        if ($mod) { $version = "" + ($mod | Sort-Object Version -Descending | Select-Object -First 1).Version }
-    }
+    $version = $null
+    $mod = Get-Module RelaxedIT.Update
+    if ($mod) { $version = "" + ($mod | Sort-Object Version -Descending | Select-Object -First 1).Version }
     $script:RelaxedITRun = [ordered]@{
         schemaVersion = $script:RelaxedITRunSchemaVersion
         computer      = [System.Environment]::MachineName
@@ -1497,11 +1497,36 @@ function Get-RelaxedITInstallId
     return $id
 }
 
+function Set-RelaxedITSelfUpdateResult
+{
+    <#
+    .SYNOPSIS
+        Notes the result of a self update that really ran (selfupdate.json). The next telemetry "run" event sends it
+        as counter selfUpdateOk or selfUpdateFailed and deletes the file. Self update and patch run are rarely in the
+        same task run (72 h vs 8 h), so the result has to wait in a file. Never throws.
+    #>
+    param (
+        [bool]$Ok,
+        [string]$Root = $script:RelaxedITRoot
+    )
+    try
+    {
+        if (-not (Test-Path -Path $Root)) { New-Item -ItemType Directory -Path $Root -Force | Out-Null }
+        [pscustomobject]@{ result = $(if ($Ok) { "ok" } else { "failed" }); time = (Get-Date).ToString("o") } |
+            ConvertTo-Json -Compress | Set-Content -Path (Join-Path $Root "selfupdate.json") -Encoding UTF8
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[INF] selfupdate.json not written (ignored): $($_.Exception.Message)"
+    }
+}
+
 function Test-RelaxedITTelemetryEnabled
 {
     <#
     .SYNOPSIS
-        $true only if relaxedit.json says "telemetry": true, an url is known and RELAXEDIT_TELEMETRY is not 0/false/off.
+        On by default (opt-out). $false if relaxedit.json says "telemetry": false, RELAXEDIT_TELEMETRY is 0/false/off/no
+        or no url is known.
     #>
     param (
         [Parameter(Mandatory = $true)]$Config
@@ -1510,7 +1535,9 @@ function Test-RelaxedITTelemetryEnabled
     if (-not $envValue) { $envValue = "" + [System.Environment]::GetEnvironmentVariable("RELAXEDIT_TELEMETRY", "Machine") }
     if ($envValue -and $envValue.Trim().ToLower() -in @("0", "false", "off", "no")) { return $false }
     if (-not $Config.telemetryUrl) { return $false }
-    return ($Config.telemetry -eq $true -or "$($Config.telemetry)".ToLower() -in @("true", "1", "on"))
+    # not set = on. Only an explicit "off" value switches it off.
+    if ($null -eq $Config.telemetry -or "$($Config.telemetry)" -eq "") { return $true }
+    return ("$($Config.telemetry)".ToLower() -notin @("false", "0", "off", "no"))
 }
 
 function Get-RelaxedITTelemetryPayload
@@ -1547,6 +1574,15 @@ function Get-RelaxedITTelemetryPayload
         if ($Run.patch.engines) { $patch["engines"] = [string]$Run.patch.engines }
         $payload["patch"] = $patch
     }
+    # result of the last self update that was not sent yet (see Set-RelaxedITSelfUpdateResult)
+    $selfUpdate = Join-Path $Root "selfupdate.json"
+    if (Test-Path -Path $selfUpdate)
+    {
+        $r = $null
+        try { $r = Get-Content -Path $selfUpdate -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { }
+        if ($r.result -eq "ok") { $payload["counters"] = [ordered]@{ selfUpdateOk = 1 } }
+        elseif ($r.result -eq "failed") { $payload["counters"] = [ordered]@{ selfUpdateFailed = 1 } }
+    }
     return [pscustomobject]$payload
 }
 
@@ -1571,6 +1607,8 @@ function Send-RelaxedITRunReportTelemetry
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
         $null = Invoke-WebRequest -Uri $Url -Method Post -Body $body -ContentType "application/json" -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
         Write-RelaxedIT -logtext "[INF] telemetry sent ($($Run.action))"
+        # self update result is out, do not send it twice
+        Remove-Item -Path (Join-Path $Root "selfupdate.json") -Force -ErrorAction SilentlyContinue
     }
     catch
     {
@@ -1625,27 +1663,31 @@ function Test-RelaxedITTelemetry
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $status = 0
     $answer = ""
+    $worker = ""
     try
     {
         $resp = Invoke-WebRequest -Uri $Url -Method Post -Body $body -ContentType "application/json" -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
         $status = [int]$resp.StatusCode
         $answer = "" + $resp.Content
+        if ($resp.Headers) { $worker = "" + ($resp.Headers["x-relaxedit-worker"] | Select-Object -First 1) }
     }
     catch
     {
         if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch { } }
-        $answer = $_.Exception.Message
+        # pwsh 7 has the answer body (e.g. "bad field: app not allowed") in ErrorDetails
+        $answer = if ($_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
     }
     $result = [pscustomobject]@{
         Ok         = ($status -eq 204)
         StatusCode = $status
         Answer     = $answer
         Ms         = [int]$watch.Elapsed.TotalMilliseconds
+        Worker     = $worker
         Url        = $Url
         Sent       = $body
     }
     $color = if ($result.Ok) { "Green" } else { "Red" }
-    Write-RelaxedIT -logtext "[TEST] telemetry $Url app $($App.ToLower()) $version -> $status in $($result.Ms) ms $answer" -ForegroundColor $color
+    Write-RelaxedIT -logtext "[TEST] telemetry $Url app $($App.ToLower()) $version -> $status in $($result.Ms) ms, worker $worker $answer" -ForegroundColor $color
     return $result
 }
 
@@ -1726,9 +1768,10 @@ function RelaxedIT.Update.Task
         $disabled = @($cfg.disabledSteps | Where-Object { $_ } | ForEach-Object { "$_" })
         $reporters = @($cfg.reporters | Where-Object { $_ } | ForEach-Object { "$_" })
         $reporters = @($reporters | Where-Object { $_ -ne "telemetry" })
-        if (Test-RelaxedITTelemetryEnabled -Config $cfg) { $reporters += "telemetry" }
+        $telemetryOn = Test-RelaxedITTelemetryEnabled -Config $cfg
+        if ($telemetryOn) { $reporters += "telemetry" }
         if ($cfg.telemetryUrl) { $script:RelaxedITTelemetryUrl = [string]$cfg.telemetryUrl }
-        Write-RelaxedIT -logtext "[START] RelaxedIT.Update.Task ring $($cfg.ring), patch every $maxhours h, self update every $($cfg.moduleUpdateHours) h"
+        Write-RelaxedIT -logtext "[START] RelaxedIT.Update.Task ring $($cfg.ring), patch every $maxhours h, self update every $($cfg.moduleUpdateHours) h, telemetry $(if ($telemetryOn) { 'on (off: Set-RelaxedITClientConfig -Telemetry off)' } else { 'off' })"
 
         $null = New-RelaxedITRun -Ring ([int]$cfg.ring)
         $ctx = [pscustomobject]@{

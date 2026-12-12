@@ -9,6 +9,8 @@
     4. optional: -Ring 0 for admin/test PCs (get new RelaxedIT releases immediately), default ring 1 = 48 h delay
     5. RelaxedIT.Resources.OneclickInstall: choco, pwsh 7, all modules, folder ACL, bootstrap, scheduled task
     6. smoke test, summary, exit code (0 = ok, 1 = failed)
+    Telemetry is on by default (anonymous: random install id, version, ring, PowerShell/Windows build, patch counters).
+    -NoTelemetry switches it off on this PC, later: Set-RelaxedITClientConfig -Telemetry off
 
 .EXAMPLE
     # one liner (default ring 1)
@@ -21,12 +23,17 @@
 .EXAMPLE
     # local file, e.g. Windows Sandbox or software deployment
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Ring 1
+
+.EXAMPLE
+    # without telemetry
+    & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://raw.githubusercontent.com/josy1024/RelaxedIT/refs/heads/main/install.ps1'))) -NoTelemetry
 #>
 [CmdletBinding()]
 param (
     [ValidateSet(-1, 0, 1)]
     [int]$Ring = -1,
     [switch]$NoElevate,
+    [switch]$NoTelemetry,
     [switch]$Pause
 )
 
@@ -84,6 +91,7 @@ function Invoke-RelaxedITInstall
         }
         $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$tmp`" -NoElevate -Pause"
         if ($Ring -ge 0) { $argList += " -Ring $Ring" }
+        if ($NoTelemetry) { $argList += " -NoTelemetry" }
         try
         {
             $p = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe") -Verb RunAs -ArgumentList $argList -Wait -PassThru -ErrorAction Stop
@@ -131,6 +139,26 @@ function Invoke-RelaxedITInstall
     if ($Ring -ge 0)
     {
         Set-RelaxedITClientConfig -Ring $Ring
+    }
+
+    # --- 4b. telemetry (on by default, a setting already in relaxedit.json stays as it is)
+    $setCfg = Get-Command Set-RelaxedITClientConfig -ErrorAction SilentlyContinue
+    $canTelemetry = $setCfg -and $setCfg.Parameters.ContainsKey("Telemetry")
+    if ($NoTelemetry -and $canTelemetry)
+    {
+        Set-RelaxedITClientConfig -Telemetry off
+    }
+    if ($canTelemetry)
+    {
+        $on = Test-RelaxedITTelemetryEnabled -Config (Get-RelaxedITClientConfig)
+        if ($on)
+        {
+            Write-Step "Telemetry ON (anonymous: random install id, version, patch counters, no computer/user name). Off: Set-RelaxedITClientConfig -Telemetry off"
+        }
+        else
+        {
+            Write-Step "Telemetry off."
+        }
     }
 
     # --- 5. everything else + smoke test
