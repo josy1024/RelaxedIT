@@ -12,11 +12,14 @@ BeforeAll {
     $script:tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("relaxedit-csv-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $script:tmp -Force | Out-Null
     $env:RelaxedIT_ContextFile = Join-Path $script:tmp "context.jsonl"
+    # tests may run in an agent shell (CLAUDECODE=1): write the context anyway
+    $env:RelaxedIT_NoSave = "0"
 }
 
 AfterAll {
     Remove-Item -Path $script:tmp -Recurse -Force -ErrorAction SilentlyContinue
     $env:RelaxedIT_ContextFile = $null
+    $env:RelaxedIT_NoSave = $null
     $env:RelaxedIT_Csv = $null
     $env:RelaxedIT_Kontext = $null
     $global:RelaxedITContext = $null
@@ -52,11 +55,11 @@ Describe "Search-RelaxedCsv -Id" {
         @(Search-RelaxedCsv -Id 99999 -Path $script:people -NoSave).Count | Should -Be 0
     }
 
-    It "answers with header + raw line (-AsText)" {
+    It "answers as TSV with line number (-AsText)" {
         $t = Search-RelaxedCsv -Id 42 -Path $script:people -AsText -NoSave
         $t | Should -Match '# Search-RelaxedCsv "id=42" \| 1 Zeilen in 1 Dateien'
-        $t | Should -Match '(?m)^id,first_name,last_name,email,gender,ip_address\r?$'
-        $t | Should -Match '(?m)^42,Lacey,Barracks,lbarracks15@spiegel.de,Female,254.145.36.209\r?$'
+        $t | Should -Match "(?m)^Zeile\tid\tfirst_name\tlast_name\temail\tgender\tip_address\r?$"
+        $t | Should -Match "(?m)^43\t42\tLacey\tBarracks\tlbarracks15@spiegel.de\tFemale\t254.145.36.209\r?$"
     }
 }
 
@@ -108,7 +111,7 @@ Describe "Search-RelaxedCsv full text" {
 
     It "caps the text at -MaxRows and says how many are left" {
         $t = Search-RelaxedCsv Female -Column gender -Exact -Path $script:people -MaxRows 3 -AsText -NoSave
-        ($t -split "`n" | Where-Object { $_ -match '^\d+,' }).Count | Should -Be 3
+        ($t -split "`n" | Where-Object { $_ -match '^\d+\t' }).Count | Should -Be 3
         $t | Should -Match '\(\+\d+ weitere Zeilen, -MaxRows\)'
     }
 
@@ -133,6 +136,141 @@ Describe "Search-RelaxedCsv full text" {
 
     It "throws without pattern and without -Id" {
         { Search-RelaxedCsv -Path $script:people -NoSave } | Should -Throw "*Nothing to search*"
+    }
+}
+
+Describe "Search-RelaxedCsv for big exports (agents)" {
+    BeforeAll {
+        # small "Auftrag" export: semicolon, Windows-1252 without BOM, German decimal comma, a cell with line breaks
+        $script:auf = Join-Path $script:tmp "auftraege.csv"
+        $lines = @(
+            'Auftragsnummer;Kunde;Auftragsbezeichnung;Kalk_Auflage;DB1;PKZ_Prz;Notiz'
+            '100;Müller GmbH;Broschüre A4;5000;1.234,50;35,5;ok'
+            '101;Müller GmbH;Flyer A5;10000;800,00;12,0;"zwei' 
+            'Zeilen; mit Semikolon"'
+            '102;Huber KG;Broschüre A5;2000;2.500,00;41,25;"sagt ""dringend"""'
+            '1010;Huber KG;Plakat;100;99,90;8;'
+        )
+        [System.IO.File]::WriteAllText($script:auf, (($lines -join "`r`n") + "`r`n"), [System.Text.Encoding]::GetEncoding(1252))
+    }
+
+    It "reads Windows-1252 without BOM (umlauts ok)" {
+        $r = @(Search-RelaxedCsv "müller" -Path $script:auf -NoSave)
+        $r.Count | Should -Be 2
+        $r[0].Auftragsbezeichnung | Should -Be "Broschüre A4"
+    }
+
+    It "-Encoding UTF8 forces UTF-8 (then the umlaut is broken)" {
+        @(Search-RelaxedCsv "müller" -Path $script:auf -Encoding UTF8 -NoSave).Count | Should -Be 0
+    }
+
+    It "keeps a quoted cell with line breaks as one record and counts the start line" {
+        $r = @(Search-RelaxedCsv "Semikolon" -Path $script:auf -NoSave)
+        $r.Count | Should -Be 1
+        $r[0].Auftragsnummer | Should -Be "101"
+        $r[0].Notiz | Should -Be "zwei`nZeilen; mit Semikolon"
+        $t = Search-RelaxedCsv "Semikolon" -Path $script:auf -AsText -NoSave
+        $t | Should -Match "(?m)^3\t101\t"
+        $t | Should -Match 'zwei\\nZeilen'
+        @(Search-RelaxedCsv -Line 5 -Path $script:auf -NoSave)[0].Auftragsnummer | Should -Be "102"
+    }
+
+    It "unescapes double quotes" {
+        @(Search-RelaxedCsv -Id 102 -IdColumn Auftragsnummer -Path $script:auf -NoSave)[0].Notiz | Should -Be 'sagt "dringend"'
+    }
+
+    It "-IdColumn: exact, 101 is not 1010; first existing name wins" {
+        $r = @(Search-RelaxedCsv -Id 101 -IdColumn P_Nummern, Auftragsnummer -Path $script:auf -NoSave)
+        $r.Count | Should -Be 1
+        $r[0].Auftragsbezeichnung | Should -Be "Flyer A5"
+    }
+
+    It "takes the id column from `$env:RelaxedIT_CsvIdColumn" {
+        $env:RelaxedIT_CsvIdColumn = "P_Nummern,Auftragsnummer"
+        try { @(Search-RelaxedCsv -Id 1010 -Path $script:auf -NoSave)[0].Kunde | Should -Be "Huber KG" }
+        finally { $env:RelaxedIT_CsvIdColumn = $null }
+    }
+
+    It "-All needs every pattern (and), default is or" {
+        @(Search-RelaxedCsv "huber", "broschüre" -Path $script:auf -NoSave).Count | Should -Be 3
+        $r = @(Search-RelaxedCsv "huber", "broschüre" -All -Path $script:auf -NoSave)
+        $r.Count | Should -Be 1
+        $r[0].Auftragsnummer | Should -Be "102"
+    }
+
+    It "-Count only counts per file" {
+        $c = @(Search-RelaxedCsv "broschüre" -Count -Path $script:auf -NoSave)
+        $c.Count | Should -Be 1
+        $c[0].Count | Should -Be 2
+        Search-RelaxedCsv "gmbh" -Count -Path $script:auf -AsText -NoSave | Should -Match "(?m)^2\tauftraege.csv"
+    }
+
+    It "-Select gives only these columns, wildcards ok" {
+        $r = @(Search-RelaxedCsv -Id 100 -IdColumn Auftragsnummer -Select Auftragsnummer, Kalk_* -Path $script:auf -NoSave)
+        @($r[0].PSObject.Properties.Name) | Should -Be @("Auftragsnummer", "Kalk_Auflage")
+        $t = Search-RelaxedCsv -Id 100 -IdColumn Auftragsnummer -Select Auftragsnummer, DB1 -Path $script:auf -AsText -NoSave
+        $t | Should -Match "(?m)^Zeile\tAuftragsnummer\tDB1\r?$"
+        $t | Should -Match "(?m)^2\t100\t1.234,50\r?$"
+    }
+
+    It "-Where with ConvertTo-RelaxedNumber (decimal comma)" {
+        $r = @(Search-RelaxedCsv -Where { (ConvertTo-RelaxedNumber $_.PKZ_Prz) -gt 30 } -Path $script:auf -NoSave)
+        @($r | ForEach-Object { $_.Auftragsnummer }) | Should -Be @("100", "102")
+    }
+
+    It "-SortBy sorts numbers as numbers (1.234,50 > 800,00), -Top cuts" {
+        $r = @(Search-RelaxedCsv -Where { $true } -SortBy DB1 -Descending -Top 2 -Path $script:auf -NoSave)
+        @($r | ForEach-Object { $_.Auftragsnummer }) | Should -Be @("102", "100")
+    }
+
+    It "-Line gets one full row" {
+        $t = Search-RelaxedCsv -Line 6 -Path $script:auf -AsText -NoSave
+        $t | Should -Match "(?m)^6\t1010\tHuber KG\tPlakat"
+    }
+}
+
+Describe "ConvertTo-RelaxedNumber" {
+    It "<In> -> <Out>" -ForEach @(
+        @{ In = "30,5"; Out = 30.5 }
+        @{ In = "30.5"; Out = 30.5 }
+        @{ In = "1.234,56"; Out = 1234.56 }
+        @{ In = "1,234.56"; Out = 1234.56 }
+        @{ In = "1.234.567"; Out = 1234567 }
+        @{ In = "12 %"; Out = 12 }
+        @{ In = "-3,25"; Out = -3.25 }
+    ) {
+        ConvertTo-RelaxedNumber $In | Should -Be $Out
+    }
+
+    It "returns `$null for text and empty cells" {
+        ConvertTo-RelaxedNumber "abc" | Should -BeNullOrEmpty
+        ConvertTo-RelaxedNumber "" | Should -BeNullOrEmpty
+    }
+}
+
+Describe "Context store: RelaxedIT_NoSave" {
+    It "writes nothing with `$env:RelaxedIT_NoSave=1, even without -NoSave" {
+        Show-RelaxedContext -Clear | Out-Null
+        $env:RelaxedIT_NoSave = "1"
+        try { Search-RelaxedCsv -Id 42 -Path $script:people | Out-Null }
+        finally { $env:RelaxedIT_NoSave = "0" }
+        $env:RelaxedIT_Kontext | Should -BeNullOrEmpty
+        Test-Path $env:RelaxedIT_ContextFile | Should -BeFalse
+    }
+
+    It "writes nothing in an agent shell (CLAUDECODE=1) unless RelaxedIT_NoSave=0" {
+        Show-RelaxedContext -Clear | Out-Null
+        $oldCc = $env:CLAUDECODE
+        $env:CLAUDECODE = "1"; $env:RelaxedIT_NoSave = $null
+        try
+        {
+            Search-RelaxedCsv -Id 42 -Path $script:people | Out-Null
+            $env:RelaxedIT_Kontext | Should -BeNullOrEmpty
+            $env:RelaxedIT_NoSave = "0"
+            Search-RelaxedCsv -Id 42 -Path $script:people | Out-Null
+            $env:RelaxedIT_Kontext | Should -Match "Lacey"
+        }
+        finally { $env:CLAUDECODE = $oldCc; $env:RelaxedIT_NoSave = "0" }
     }
 }
 

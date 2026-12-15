@@ -1,7 +1,8 @@
 ﻿# RelaxedIT.Search
 
 Lokale, geskriptete Suche ohne KI. Liefert nur die relevanten Treffer, damit ein LLM- oder Harness-Kontext klein bleibt.
-Extra-Modul: läuft unter PS 5.1 und pwsh 7, kommt über die Gallery, nicht auf Kunden-PCs und nicht ins Self-Update.
+Läuft unter PS 5.1 und pwsh 7, kommt über die Gallery und ist im Self-Update (RelaxedIT.Update), also auch auf den Kunden-PCs.
+Dort schreibt es nur dann in den Kontextspeicher, wenn jemand interaktiv sucht. Der Update-Task ruft nichts davon auf.
 
 ```powershell
 Install-Module RelaxedIT.Search -Scope CurrentUser
@@ -21,16 +22,29 @@ Find-RelaxedCommand csv -Module *                   # alle Module, dauert länge
 Search-RelaxedCsv -Id 42 -Path .\traindata -AsText              # exakt nach id
 Search-RelaxedCsv kim -Column first_name -Path .\traindata       # nur eine Spalte
 Search-RelaxedCsv zoombox -Path .\traindata -AsText              # Volltext, ganze Zeile
+
+# große Exporte (Agenten): erst zählen, dann eng + wenige Spalten
+$env:RelaxedIT_NoSave = 1                                        # Agenten-Lauf: nix in den Kontextspeicher
+$env:RelaxedIT_CsvIdColumn = "Auftragsnummer,P_Nummern"
+Search-RelaxedCsv "Müller", "Broschüre" -All -Count -Path .\export.csv -AsText
+Search-RelaxedCsv "Müller", "Broschüre" -All -Path .\export.csv -Select Auftragsnummer,Auftragsbezeichnung,DB1 -AsText
+Search-RelaxedCsv -Id 4711 -Path .\export.csv -Select Auftragsnummer,Kalk_* -AsText
+Search-RelaxedCsv -Path .\export.csv -Where { (ConvertTo-RelaxedNumber $_.PKZ_Prz) -gt 30 } -SortBy DB1 -Descending -Top 10 -Select Auftragsnummer,DB1,PKZ_Prz -AsText
+Search-RelaxedCsv -Line 1234 -Path .\export.csv -AsText           # eine Zeile komplett
 ```
 
 * Datei als Start: folgt `[text](x.md)` und `[[x]]` bis `-Depth` (Default 2). Web-Links werden ignoriert.
 * Ordner als Start oder `-DeepIndex`: alle Dateien darunter (`-Include`, Default `*.md`), meiste Treffer zuerst.
 * Ohne Schalter kommen Objekte (Datei, Zeile, Text, Before, After), mit `-AsText` ein kompakter Block, gekappt bei `-MaxChars`.
 * Jede Suche landet in `$global:RelaxedITContext`, `$env:RelaxedIT_Kontext` (letzte Suche als Text, nur diese Session)
-  und in `%LOCALAPPDATA%\RelaxedIT\context.jsonl` (letzte 50 Suchen, auch für neue Prozesse). `-NoSave` lässt das weg.
+  und in `%LOCALAPPDATA%\RelaxedIT\context.jsonl` (letzte 50 Suchen, auch für neue Prozesse). `-NoSave` lässt das weg,
+  ebenso `$env:RelaxedIT_NoSave=1` und eine Agenten-Shell (`$env:CLAUDECODE=1`, Claude Code setzt das). `$env:RelaxedIT_NoSave=0` speichert trotzdem.
 * Find-RelaxedCommand sucht in Name, Synopsis, Beschreibung und Parametern (Name zählt am meisten). Default sind RelaxedIT*-Module, auch installierte, die noch nicht geladen sind. Landet ebenfalls im Kontext.
 * Nur lesen, kein Index, keine Datenbank.
 
-* Search-RelaxedCsv: `-Id` (exakt, Spalte id oder erste Spalte), `-Column` (nur diese Spalte, `-Exact` ganze Zelle) oder Volltext. Trennzeichen `,` `;` Tab automatisch. `-AsText` = Kopfzeile + Rohzeilen, gekappt bei `-MaxRows`/`-MaxChars`. Beispiele mit Ausgabe: [docs/RelaxedIT.Search-Beispiele.md](../../docs/RelaxedIT.Search-Beispiele.md).
+* Search-RelaxedCsv streamt die Datei (kein Import-Csv), filtert die Rohzeile mit `IndexOf` vor und parst nur Treffer. 8 MB / 155 Spalten: 0,2 s statt 5,5 s.
+  Filter (alle zusammen = und): Begriffe (oder, `-All` = und), `-Column` (`-Exact`), `-Id` (`-IdColumn`), `-Line`, `-Where { }`.
+  Dann `-SortBy`/`-Descending`/`-Top`, `-Select` (Wildcards), `-Count` nur zählen. `-AsText` = TSV mit Zeilennummer, gekappt bei `-MaxRows`/`-MaxChars`.
+  Zellen mit Zeilenumbruch ok, Encoding BOM / UTF-8 / sonst Windows-1252 (`-Encoding`). Zahlen mit Komma: `ConvertTo-RelaxedNumber`. Beispiele mit Ausgabe: [docs/RelaxedIT.Search-Beispiele.md](../../docs/RelaxedIT.Search-Beispiele.md).
 
 Geplant: Search-RelaxedJson.

@@ -15,7 +15,9 @@ cd C:\repos\RelaxedIT
 
 ## 1. Suche nach ID
 
-`-Id` vergleicht exakt mit der Spalte `id` (gibt es keine, dann mit der ersten Spalte). `-Id 4` liefert also nicht 14, 40 oder 42.
+`-Id` vergleicht exakt mit der Id-Spalte. `-Id 4` liefert also nicht 14, 40 oder 42.
+Welche Spalte: `-IdColumn` (mehrere Namen gehen, der erste, den es in der Datei gibt), sonst `$env:RelaxedIT_CsvIdColumn`, sonst `id`, sonst die erste Spalte.
+Bei den Auftragsexporten z. B. `-IdColumn Auftragsnummer, P_Nummern`.
 
 ```powershell
 Search-RelaxedCsv -Id 42 -Path .\traindata\MOCK_DATA.csv -AsText
@@ -25,9 +27,11 @@ Search-RelaxedCsv -Id 42 -Path .\traindata\MOCK_DATA.csv -AsText
 # Search-RelaxedCsv "id=42" | 1 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata\MOCK_DATA.csv (Id)
 
 ## MOCK_DATA.csv
-id,first_name,last_name,email,gender,ip_address
-42,Lacey,Barracks,lbarracks15@spiegel.de,Female,254.145.36.209
+Zeile	id	first_name	last_name	email	gender	ip_address
+43	42	Lacey	Barracks	lbarracks15@spiegel.de	Female	254.145.36.209
 ```
+
+`-AsText` ist TSV (Tab getrennt), vorne die Zeilennummer in der Datei (Kopfzeile = 1). Damit holt der Agent später gezielt eine Zeile nach: `-Line 43`.
 
 Ohne `-AsText` kommen Objekte, wie bei `Import-Csv`:
 
@@ -58,8 +62,8 @@ Search-RelaxedCsv kim -Column first_name -Path .\traindata\MOCK_DATA.csv -AsText
 # Search-RelaxedCsv "kim" | 1 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata\MOCK_DATA.csv (Spalte first_name)
 
 ## MOCK_DATA.csv
-id,first_name,last_name,email,gender,ip_address
-4,Kimmie,Bohlens,kbohlens3@alexa.com,Female,111.255.114.244
+Zeile	id	first_name	last_name	email	gender	ip_address
+5	4	Kimmie	Bohlens	kbohlens3@alexa.com	Female	111.255.114.244
 ```
 
 * `Search-RelaxedCsv "O'Hearn" -Column first_name` findet nix, weil O'Hearn ein `last_name` ist.
@@ -68,7 +72,7 @@ id,first_name,last_name,email,gender,ip_address
 
 ## 3. Volltext
 
-Ohne `-Id` und ohne `-Column` wird die ganze Zeile durchsucht. Mehrere Begriffe = oder.
+Ohne `-Column` wird die ganze Zeile durchsucht. Mehrere Begriffe = oder, mit `-All` = und.
 
 ```powershell
 Search-RelaxedCsv zoombox -Path .\traindata -AsText
@@ -78,10 +82,10 @@ Search-RelaxedCsv zoombox -Path .\traindata -AsText
 # Search-RelaxedCsv "zoombox" | 3 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata (Volltext)
 
 ## MOCK_DATA_SW.csv
-id,company,email,name,version
-2,Zoombox,jvanniekerk1@hibu.com,Solarbreeze,4.16
-443,Zoombox,bcobbca@irs.gov,Flowdesk,1.0
-711,Zoombox,nansteadjq@multiply.com,Zoolab,0.1.6
+Zeile	id	company	email	name	version
+3	2	Zoombox	jvanniekerk1@hibu.com	Solarbreeze	4.16
+444	443	Zoombox	bcobbca@irs.gov	Flowdesk	1.0
+712	711	Zoombox	nansteadjq@multiply.com	Zoolab	0.1.6
 ```
 
 Viele Treffer werden gekappt, damit der LLM-Kontext klein bleibt:
@@ -94,12 +98,93 @@ Search-RelaxedCsv Female -Column gender -Exact -Path .\traindata\MOCK_DATA.csv -
 # Search-RelaxedCsv "Female" | 46 Zeilen in 1 Dateien | Quelle: ...\MOCK_DATA.csv (Spalte gender)
 
 ## MOCK_DATA.csv
-id,first_name,last_name,email,gender,ip_address
-3,Bendite,Kennelly,bkennelly2@meetup.com,Female,247.101.217.46
-4,Kimmie,Bohlens,kbohlens3@alexa.com,Female,111.255.114.244
-5,Gilda,Draysay,gdraysay4@blog.com,Female,249.4.177.97
+Zeile	id	first_name	last_name	email	gender	ip_address
+4	3	Bendite	Kennelly	bkennelly2@meetup.com	Female	247.101.217.46
+5	4	Kimmie	Bohlens	kbohlens3@alexa.com	Female	111.255.114.244
+6	5	Gilda	Draysay	gdraysay4@blog.com	Female	249.4.177.97
 (+43 weitere Zeilen, -MaxRows)
 ```
+
+## 3a. Große Exporte für Agenten (2-10 MB, bis 155 Spalten)
+
+Reihenfolge, die sich bewährt: erst zählen, dann eng suchen, nur die Spalten holen, die du brauchst.
+
+```powershell
+# 1. wie breit ist die Suche?
+Search-RelaxedCsv flowdesk -Count -Path .\traindata -AsText
+```
+
+```text
+# Search-RelaxedCsv "flowdesk" | 14 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata (Volltext, Count)
+14	MOCK_DATA_SW.csv
+0	MOCK_DATA.csv
+```
+
+```powershell
+# 2. alle Begriffe müssen passen (-All), nur ein paar Spalten (-Select, Wildcards gehen: Kalk_*)
+Search-RelaxedCsv zoombox, flowdesk -All -Path .\traindata -Select id,company,name -AsText
+```
+
+```text
+# Search-RelaxedCsv "zoombox", "flowdesk" | 1 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata (Volltext, alle)
+
+## MOCK_DATA_SW.csv
+Zeile	id	company	name
+444	443	Zoombox	Flowdesk
+```
+
+```powershell
+# 3. eine Zeile komplett nachholen
+Search-RelaxedCsv -Line 444 -Path .\traindata\MOCK_DATA_SW.csv -AsText
+```
+
+```text
+# Search-RelaxedCsv "zeile=444" | 1 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata\MOCK_DATA_SW.csv (Zeile)
+
+## MOCK_DATA_SW.csv
+Zeile	id	company	email	name	version
+444	443	Zoombox	bcobbca@irs.gov	Flowdesk	1.0
+```
+
+`-Where`, `-SortBy`, `-Top` laufen auf den geparsten Treffern:
+
+```powershell
+Search-RelaxedCsv -Path .\traindata\MOCK_DATA_SW.csv -Where { $_.company -eq "Zoombox" } -SortBy version -Descending -Select id,name,version -AsText
+```
+
+```text
+# Search-RelaxedCsv "where $_.company -eq "Zoombox"" | 3 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata\MOCK_DATA_SW.csv (Where)
+
+## MOCK_DATA_SW.csv
+Zeile	id	name	version
+3	2	Solarbreeze	4.16
+444	443	Flowdesk	1.0
+712	711	Zoolab	0.1.6
+```
+
+Achtung bei Zahlen: Zellen sind Text. `[double]"30,5"` ergibt in PowerShell 305, nicht 30,5 (Komma = Tausender).
+Für deutsche Exporte daher `ConvertTo-RelaxedNumber` nehmen, das kann `30,5`, `1.234,56`, `1,234.56` und `12 %`:
+
+```powershell
+Search-RelaxedCsv "Müller" -Path .\export.csv -IdColumn Auftragsnummer `
+    -Where { (ConvertTo-RelaxedNumber $_.PKZ_Prz) -gt 30 } -SortBy DB1 -Descending -Top 10 `
+    -Select Auftragsnummer,Auftragsbezeichnung,Kalk_Auflage,DB1,PKZ_Prz -AsText
+```
+
+`-SortBy` sortiert eine Spalte als Zahl, wenn alle Werte Zahlen sind (auch mit Komma), sonst als Text.
+
+Gemessen mit einem Export wie bei den Aufträgen (8 MB, 12.000 Zeilen, 155 Spalten, `;`, Windows-1252), pwsh 7.4:
+
+| Aufruf | vorher (0.1.6-Code) | jetzt |
+|---|---|---|
+| `-Id 205000` | 5,5 s, +427 MB | 0,2 s, +22 MB |
+| Volltext, 1 Treffer, `-Select` | | 0,4 s |
+| `-Count` bei 2.400 Treffern | | 0,4 s |
+| `-Where` über alle Zeilen | | 1-2 s |
+| `-Line 5000` | | 0,03 s |
+
+Warum schnell: die Datei wird Zeile für Zeile gestreamt, die Rohzeile mit `IndexOf` vorgefiltert, geparst werden nur Kopfzeile und Kandidaten.
+`-Where` bekommt nur die Spalten, die der Scriptblock per `$_.Name` anspricht.
 
 ### Alternative: Search-RelaxedText auf CSV
 
@@ -128,7 +213,7 @@ Search-RelaxedText zoombox -Path .\traindata -Include *.csv -Context 1 -AsText
 
 ## 4. Die Antwort: wo landet das Ergebnis
 
-Jede Suche (ohne `-NoSave`) landet in
+Jede Suche landet in (außer mit `-NoSave`, `$env:RelaxedIT_NoSave=1` oder in einer Agenten-Shell mit `$env:CLAUDECODE=1`; `$env:RelaxedIT_NoSave=0` speichert trotzdem)
 
 * `$env:RelaxedIT_Kontext`: der `-AsText`-Block der letzten Suche, z.B. für den nächsten Harness-Aufruf
 * `$global:RelaxedITContext`: alle Suchen dieser Session als Objekte
@@ -150,4 +235,5 @@ Show-RelaxedContext -List
 
 * Trennzeichen wird aus der Kopfzeile erkannt: `,` `;` (deutsches Excel) oder Tab. `-Delimiter` übersteuert.
 * Ohne `-Path` nimmt es `$env:RelaxedIT_Csv` (Datei oder Ordner).
-* Eine Zeile = ein Datensatz. Zellen mit Zeilenumbruch drin (in Anführungszeichen) werden nicht sauber erkannt.
+* Zellen mit Zeilenumbruch in Anführungszeichen sind ein Datensatz. `Zeile` ist die Zeile, in der er anfängt. In `-AsText` steht der Umbruch als `\n`.
+* Encoding: BOM gewinnt. Ohne BOM UTF-8, wenn das erste MB gültiges UTF-8 ist, sonst Windows-1252 (PrintPlus, Excel "CSV (Trennzeichen-getrennt)"). `-Encoding UTF8` / `-Encoding 1252` erzwingt es. `-Verbose` zeigt, was genommen wurde.
