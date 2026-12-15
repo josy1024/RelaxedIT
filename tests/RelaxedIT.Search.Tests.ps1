@@ -211,3 +211,18 @@ Describe "Find-RelaxedCommand" {
         ((RelaxedIT.Explain) -join "`n") | Should -Match 'Search-RelaxedText'
     }
 }
+
+Describe "Get-Help of RelaxedIT.Search" {
+    BeforeDiscovery {
+        Import-Module (Join-Path (Split-Path -Parent $PSScriptRoot) "src/RelaxedIT.Search/RelaxedIT.Search.psd1") -Force
+        $script:cmds = @(Get-Command -Module RelaxedIT.Search -CommandType Function | ForEach-Object { @{ Name = $_.Name } })
+    }
+
+    It "<Name> has a synopsis, an example and help for every parameter" -ForEach $script:cmds {
+        $h = Get-Help $Name
+        ($h.Synopsis | Out-String).Trim() | Should -Not -Match "^$Name"
+        @($h.examples.example).Count | Should -BeGreaterThan 0
+        $missing = @($h.parameters.parameter | Where-Object { $_ -and -not (($_.description | Out-String).Trim()) } | ForEach-Object { $_.name })
+        $missing | Should -BeNullOrEmpty -Because "every parameter needs a comment line above it"
+    }
+}

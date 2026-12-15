@@ -41,6 +41,7 @@ function Add-RelaxedContext
     #>
     [CmdletBinding()]
     param (
+        # search result: Time, Command, Pattern, Source, Files, Hits, Text
         [Parameter(Mandatory = $true)]
         [object]$Entry
     )
@@ -79,6 +80,7 @@ function Search-RelaxedText
         Without -Path: -Brain <Name> reads $env:RelaxedIT_Brain_<Name>, otherwise $env:RelaxedIT_Brain.
         Every search is stored in $global:RelaxedITContext, $env:RelaxedIT_Kontext and the context file
         (see Get-RelaxedContextPath). Show-RelaxedContext / RelaxedIT.Explain shows it again.
+        Not stored with -NoSave, $env:RelaxedIT_NoSave=1 or in an agent shell ($env:CLAUDECODE=1; $env:RelaxedIT_NoSave=0 stores anyway).
 
     .EXAMPLE
         Search-RelaxedText prusa -Path C:\Users\me\OneDrive\ClaudeAI\brain.md -AsText
@@ -89,11 +91,14 @@ function Search-RelaxedText
     #>
     [CmdletBinding()]
     param (
+        # words to look for (or)
         [Parameter(Mandatory = $true, Position = 0)]
         [string[]]$Pattern,
 
+        # start point: file (follow links) or folder; default $env:RelaxedIT_Brain
         [string]$Path,
 
+        # named start point: reads $env:RelaxedIT_Brain_<Name>, e.g. firma
         [string]$Brain,
 
         # follow the whole folder instead of the links only
@@ -107,13 +112,16 @@ function Search-RelaxedText
         [ValidateRange(0, 50)]
         [int]$Context = 3,
 
+        # file filter for folders and -DeepIndex
         [string[]]$Include = @("*.md"),
 
         # Pattern is a regex (default: plain text, case insensitive)
         [switch]$Regex,
 
+        # at most this many files in the answer (most hits first)
         [int]$MaxFiles = 20,
 
+        # at most this many hits per file
         [int]$MaxHitsPerFile = 5,
 
         # hard limit for -AsText and $env:RelaxedIT_Kontext
@@ -122,7 +130,7 @@ function Search-RelaxedText
         # compact text for an LLM instead of objects
         [switch]$AsText,
 
-        # do not store this search in the context
+        # do not store this search in the context (same as $env:RelaxedIT_NoSave=1)
         [switch]$NoSave
     )
 
@@ -341,7 +349,8 @@ function Find-RelaxedCommand
         so "search" finds Search-RelaxedText as well as commands that only mention searching in their help.
         Ranking: name hit 3, synopsis 2, description or parameter 1. Modules that are installed but not
         imported are found too (PowerShell module discovery).
-        Like Search-RelaxedText the result is stored in the context (Show-RelaxedContext / RelaxedIT.Explain).
+        Like Search-RelaxedText the result is stored in the context (Show-RelaxedContext / RelaxedIT.Explain),
+        not with -NoSave, $env:RelaxedIT_NoSave=1 or in an agent shell ($env:CLAUDECODE=1).
 
     .EXAMPLE
         Find-RelaxedCommand search -AsText
@@ -359,12 +368,16 @@ function Find-RelaxedCommand
         # module filter (wildcards); also commands whose name contains "relaxed" are always included
         [string]$Module = "RelaxedIT*",
 
+        # at most this many commands (best ranking first)
         [int]$First = 30,
 
+        # -AsText: hard limit for the text
         [int]$MaxChars = 6000,
 
+        # compact list for an LLM instead of objects
         [switch]$AsText,
 
+        # do not store this search in the context (same as $env:RelaxedIT_NoSave=1)
         [switch]$NoSave
     )
 
@@ -478,6 +491,7 @@ function ConvertTo-RelaxedNumber
     #>
     # simple function on purpose (no CmdletBinding): it runs once per row in -Where, advanced functions cost ~3x more
     param (
+        # cell text (or a number), e.g. "30,5", "1.234,56", "12 %"
         [object]$Value
     )
         if ($null -eq $Value) { return $null }
@@ -572,6 +586,7 @@ function Search-RelaxedCsv
         # sort the hits by these columns (numbers are sorted as numbers, 30,5 too)
         [string[]]$SortBy,
 
+        # with -SortBy: biggest first
         [switch]$Descending,
 
         # only the first n hits (after -SortBy)
@@ -583,17 +598,22 @@ function Search-RelaxedCsv
         # only the number of hits per file
         [switch]$Count,
 
+        # , ; or tab; default: detected from the header
         [string]$Delimiter,
 
         # Auto (default), UTF8, 1252 / Windows-1252 / ANSI or any .NET encoding name
         [string]$Encoding = "Auto",
 
+        # -AsText: at most this many rows per file (the rest is counted: "+n weitere Zeilen")
         [int]$MaxRows = 20,
 
+        # -AsText: hard limit for the whole text (and $env:RelaxedIT_Kontext)
         [int]$MaxChars = 6000,
 
+        # compact TSV text for an LLM (line number + columns) instead of objects
         [switch]$AsText,
 
+        # do not store this search in the context (same as $env:RelaxedIT_NoSave=1)
         [switch]$NoSave
     )
 
@@ -973,8 +993,10 @@ function Show-RelaxedContext
         # how many of the last searches to show
         [int]$Last = 1,
 
+        # one line per stored search instead of the text
         [switch]$List,
 
+        # delete the context (variable, env variable, file)
         [switch]$Clear
     )
 

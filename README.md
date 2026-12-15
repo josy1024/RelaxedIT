@@ -32,6 +32,20 @@ The installer restarts itself elevated if needed, is safe to run again and ends 
 Check a client any time with `Import-Module RelaxedIT.Update; Test-RelaxedITInstallation`.
 How it works: [docs/spec-3rdparty-patching.md](docs/spec-3rdparty-patching.md)
 
+## RelaxedIT.Search (local search for LLM agents)
+
+Part of the self update since 0.1.7, so it is on every client. Searches Markdown, big CSV exports and PowerShell commands
+and returns only the hits, so an LLM context stays small. No AI, offline, only reads.
+
+```powershell
+Search-RelaxedCsv "Müller", "Broschüre" -All -Count -Path .\export.csv -AsText      # how many?
+Search-RelaxedCsv "Müller" -Path .\export.csv -Select Auftragsnummer,DB1 -AsText   # TSV with line number
+Get-Help Search-RelaxedCsv -Full
+```
+
+Agent runs: `$env:RelaxedIT_NoSave=1` (or Claude Code, it sets `CLAUDECODE=1`) writes nothing to the context store.
+More: [src/RelaxedIT.Search/README.md](src/RelaxedIT.Search/README.md), examples with real output: [docs/RelaxedIT.Search-Beispiele.md](docs/RelaxedIT.Search-Beispiele.md).
+
 ## Telemetry (on by default, opt-out)
 
 From v0.1.6 on, telemetry is ON unless you switch it off. Also on existing clients after their self update,

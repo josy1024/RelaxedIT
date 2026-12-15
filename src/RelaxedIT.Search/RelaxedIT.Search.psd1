@@ -14,7 +14,7 @@ CompanyName = 'Unknown'
 
 Copyright = '(c) Josef Lahmer. All rights reserved.'
 
-Description = 'relaxed IT Search: local scripted search (Markdown brain, later CSV/JSON/commands) that returns only the relevant hits, so an LLM context stays small. No AI, runs offline.'
+Description = 'relaxed IT Search: local scripted search (Markdown brain, big CSV exports, PowerShell commands) that returns only the relevant hits, so an LLM context stays small. No AI, runs offline.'
 
 PowerShellVersion = '5.1'
 
@@ -36,7 +36,7 @@ PrivateData = @{
 
     PSData = @{
 
-        Tags = @('search', 'markdown', 'llm', 'context', 'RelaxedIT')
+        Tags = @('search', 'markdown', 'csv', 'llm', 'context', 'RelaxedIT')
 
         LicenseUri = 'https://github.com/josy1024/RelaxedIT/blob/main/LICENSE'
 
