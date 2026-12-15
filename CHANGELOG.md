@@ -10,6 +10,20 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Changed: Search-RelaxedCsv for big exports and LLM agents, RelaxedIT.Search in the self update (2026-12-15)
+
+- streaming instead of `ReadAllLines` + `ConvertFrom-Csv`: raw line prefilter with `IndexOf`, only header and candidates are parsed.
+  8 MB / 12,000 rows / 155 columns: `-Id` 5.5 s / +427 MB -> 0.2 s / +22 MB.
+- new: `-Select` (output columns, wildcards), `-IdColumn` (several names, first that exists; `$env:RelaxedIT_CsvIdColumn`),
+  `-All` (every pattern must match), `-Count` (hits per file), `-Where { }`, `-SortBy` / `-Descending` / `-Top`, `-Line <n>`, `-Encoding`.
+- `-AsText` is now TSV with the line number in front (`Zeile<TAB>col...`), line breaks in cells as `\n`.
+- quoted cells with line breaks are one record (line = start line). Encoding: BOM, else UTF-8 if valid, else Windows-1252 (PrintPlus).
+- `ConvertTo-RelaxedNumber`: `30,5`, `1.234,56`, `1,234.56`, `12 %` -> number, for `-Where` (`[double]"30,5"` is 305 in PowerShell).
+- context store: nothing is written with `$env:RelaxedIT_NoSave=1` or in an agent shell (`$env:CLAUDECODE=1`), `RelaxedIT_NoSave=0` saves anyway.
+  Applies to all searches (`Add-RelaxedContext`).
+- `RelaxedIT.Search` is now in the module list of `RelaxedIT.Update`: installed and updated on every client (also customer PCs)
+  and checked by the health check. Before it was only on the PCs where someone installed it by hand.
+
 ### Changed: telemetry on by default (opt-out), self update result in telemetry (2026-12-12)
 
 - telemetry is now ON when `relaxedit.json` has no `"telemetry"` value, also on existing clients after the self update.

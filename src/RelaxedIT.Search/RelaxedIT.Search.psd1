@@ -1,4 +1,4 @@
-@{
+﻿@{
 
 RootModule = 'RelaxedIT.Search.psm1'
 
@@ -19,6 +19,7 @@ Description = 'relaxed IT Search: local scripted search (Markdown brain, later C
 PowerShellVersion = '5.1'
 
 FunctionsToExport = 'Add-RelaxedContext',
+               'ConvertTo-RelaxedNumber',
                'Find-RelaxedCommand',
                'Get-RelaxedContextPath',
                'Search-RelaxedCsv',

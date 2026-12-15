@@ -5,6 +5,8 @@ BeforeAll {
     Import-Module (Join-Path $repo "src/RelaxedIT.Search/RelaxedIT.Search.psd1") -Force
     $script:brain = Join-Path ([System.IO.Path]::GetTempPath()) ("relaxedit-search-" + [guid]::NewGuid())
     $env:RelaxedIT_ContextFile = Join-Path $script:brain "ctx/context.jsonl"
+    # tests may run in an agent shell (CLAUDECODE=1): write the context anyway
+    $env:RelaxedIT_NoSave = "0"
     $utf8 = New-Object System.Text.UTF8Encoding($false)   # files without BOM, like most editors write them
 
     function New-BrainFile([string]$rel, [string[]]$lines)
@@ -33,6 +35,7 @@ BeforeAll {
 AfterAll {
     Remove-Item -Path $script:brain -Recurse -Force -ErrorAction SilentlyContinue
     $env:RelaxedIT_ContextFile = $null
+    $env:RelaxedIT_NoSave = $null
     $env:RelaxedIT_Brain = $null
     $env:RelaxedIT_Brain_test = $null
     $env:RelaxedIT_Kontext = $null
