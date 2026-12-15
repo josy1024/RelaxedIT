@@ -10,6 +10,13 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Docs: Get-Help for every RelaxedIT.Search parameter, README (2026-12-15)
+
+- every parameter of the RelaxedIT.Search functions has a help line (`Get-Help Search-RelaxedCsv -Parameter *`),
+  Search-RelaxedText / Find-RelaxedCommand help names `$env:RelaxedIT_NoSave` and `CLAUDECODE`.
+- new test: synopsis, example and parameter help for every exported RelaxedIT.Search function.
+- README: section RelaxedIT.Search, module description and tags (csv).
+
 ### Changed: Search-RelaxedCsv for big exports and LLM agents, RelaxedIT.Search in the self update (2026-12-15)
 
 - streaming instead of `ReadAllLines` + `ConvertFrom-Csv`: raw line prefilter with `IndexOf`, only header and candidates are parsed.
