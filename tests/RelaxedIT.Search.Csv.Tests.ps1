@@ -57,7 +57,8 @@ Describe "Search-RelaxedCsv -Id" {
 
     It "answers as TSV with line number (-AsText)" {
         $t = Search-RelaxedCsv -Id 42 -Path $script:people -AsText -NoSave
-        $t | Should -Match '# Search-RelaxedCsv "id=42" \| 1 Zeilen in 1 Dateien'
+        $t | Should -Match '# Search-RelaxedCsv "id=42" \| 1 Zeilen in 1 Datei \| MOCK_DATA.csv \(Id\)'
+        $t | Should -Not -Match 'traindata'      # file name only, no full path in the head line
         $t | Should -Match "(?m)^Zeile\tid\tfirst_name\tlast_name\temail\tgender\tip_address\r?$"
         $t | Should -Match "(?m)^43\t42\tLacey\tBarracks\tlbarracks15@spiegel.de\tFemale\t254.145.36.209\r?$"
     }
@@ -198,11 +199,14 @@ Describe "Search-RelaxedCsv for big exports (agents)" {
         $r[0].Auftragsnummer | Should -Be "102"
     }
 
-    It "-Count only counts per file" {
-        $c = @(Search-RelaxedCsv "broschüre" -Count -Path $script:auf -NoSave)
-        $c.Count | Should -Be 1
-        $c[0].Count | Should -Be 2
-        Search-RelaxedCsv "gmbh" -Count -Path $script:auf -AsText -NoSave | Should -Match "(?m)^2\tauftraege.csv"
+    It "-Count gives one line with the number, also without -AsText" {
+        $c = Search-RelaxedCsv "broschüre" -Count -Path $script:auf -NoSave
+        "$c" | Should -Match '^2 Treffer in 1 Datei \('
+        "$c" | Should -Not -Match "`n"
+        $c.Hits | Should -Be 2
+        $c.Files | Should -Be 1
+        @($c.PerFile)[0].Count | Should -Be 2
+        Search-RelaxedCsv "gmbh" -Count -Path $script:auf -AsText -NoSave | Should -Match "^2 Treffer in 1 Datei"
     }
 
     It "-Select gives only these columns, wildcards ok" {
@@ -221,6 +225,17 @@ Describe "Search-RelaxedCsv for big exports (agents)" {
     It "-SortBy sorts numbers as numbers (1.234,50 > 800,00), -Top cuts" {
         $r = @(Search-RelaxedCsv -Where { $true } -SortBy DB1 -Descending -Top 2 -Path $script:auf -NoSave)
         @($r | ForEach-Object { $_.Auftragsnummer }) | Should -Be @("102", "100")
+    }
+
+    It "-Where as string: numbers converted, empty cells are no hit" {
+        $r = @(Search-RelaxedCsv -Where 'PKZ_Prz -gt 30' -Path $script:auf -NoSave)
+        @($r | ForEach-Object { $_.Auftragsnummer }) | Should -Be @("100", "102")
+        $r = @(Search-RelaxedCsv -Where 'DB1 -ge 1000 -and Kunde -like *Huber*' -Path $script:auf -NoSave)
+        @($r | ForEach-Object { $_.Auftragsnummer }) | Should -Be @("102")
+        $r = @(Search-RelaxedCsv -Where 'Kalk_Auflage -le 2000 -or Notiz -eq ok' -Path $script:auf -NoSave)
+        @($r | ForEach-Object { $_.Auftragsnummer }) | Should -Be @("100", "102", "1010")
+        @(Search-RelaxedCsv -Where 'Notiz -lt 5' -Path $script:auf -NoSave).Count | Should -Be 0
+        @(Search-RelaxedCsv -Where '$_.Kunde -eq "Huber KG"' -Path $script:auf -NoSave).Count | Should -Be 2
     }
 
     It "-Line gets one full row" {
@@ -290,5 +305,97 @@ Describe "Search-RelaxedText on CSV (plain text, no columns)" {
         $hits.Count | Should -Be 3
         $hits[0].Line | Should -Be 3
         $hits[0].Text | Should -Be "2,Zoombox,jvanniekerk1@hibu.com,Solarbreeze,4.16"
+    }
+}
+
+Describe "Search-RelaxedCsv agent feedback (0.1.8)" {
+    BeforeAll {
+        $script:multi = Join-Path $script:tmp "multi"
+        New-Item -ItemType Directory -Path (Join-Path $script:multi "sub") -Force | Out-Null
+        $u = New-Object System.Text.UTF8Encoding($true)
+        [System.IO.File]::WriteAllLines((Join-Path $script:multi "pp-auftraege-2025-schlank.csv"), [string[]]@("Auftragsnummer;Art;Beschr", "1;Fadenheft;kurz", ("2;Pappband;" + ("x" * 200))), $u)
+        [System.IO.File]::WriteAllLines((Join-Path $script:multi "pp-auftraege-2026-schlank.csv"), [string[]]@("Auftragsnummer;Art;Beschr", "3;Fadenheft;kurz", "4;Klebebindung;a|b"), $u)
+        [System.IO.File]::WriteAllLines((Join-Path $script:multi "pp-auftraege-2026-voll.csv"), [string[]]@("Auftragsnummer;Art;Beschr;Extra", "3;Fadenheft;kurz;1"), $u)
+        [System.IO.File]::WriteAllLines((Join-Path $script:multi "sub/personen.csv"), [string[]]@("Name;Ort", "Josy;Wien"), $u)
+    }
+
+    It "warns when the pattern has | (literal, no regex) and says so in -AsText" {
+        $t = Search-RelaxedCsv 'fadenheft|pappband' -Path $script:multi -AsText -NoSave -WarningVariable w -WarningAction SilentlyContinue
+        "$w" | Should -Match "'fadenheft','pappband'"
+        $t | Should -Match '\(keine Treffer\)'
+        $t | Should -Match 'Hinweis: Pattern ist Text, kein Regex'
+    }
+
+    It "a literal | still finds the text a|b" {
+        @(Search-RelaxedCsv 'a|b' -Path $script:multi -NoSave -WarningAction SilentlyContinue)[0].Auftragsnummer | Should -Be "4"
+    }
+
+    It "-Regex: alternatives, case insensitive, with -Column and -Exact" {
+        (Search-RelaxedCsv 'FADENHEFT|pappband' -Regex -Path $script:multi -Filter *-schlank.csv -Count -NoSave).Hits | Should -Be 3
+        @(Search-RelaxedCsv 'heft$' -Regex -Column Art -Path $script:multi -Filter *-schlank.csv -NoSave).Count | Should -Be 2
+        @(Search-RelaxedCsv 'heft' -Regex -Exact -Column Art -Path $script:multi -NoSave).Count | Should -Be 0
+        @(Search-RelaxedCsv 'faden.*' -Regex -Exact -Column Art -Path $script:multi -Filter *-schlank.csv -NoSave).Count | Should -Be 2
+    }
+
+    It "-Query is an alias for -Pattern" {
+        @(Search-RelaxedCsv -Query pappband -Path $script:multi -NoSave).Count | Should -Be 1
+    }
+
+    It "-Path takes an array and wildcards, no file twice" {
+        $p1 = Join-Path $script:multi "pp-auftraege-20*-schlank.csv"
+        $p2 = Join-Path $script:multi "pp-auftraege-2026-schlank.csv"
+        $c = Search-RelaxedCsv fadenheft -Path $p1, $p2 -Count -NoSave
+        $c.Hits | Should -Be 2
+        $c.Files | Should -Be 2
+        "$c" | Should -Match '2 Dateien durchsucht'
+    }
+
+    It "-Path folder with -Filter; -Count lists only files with hits" {
+        $c = Search-RelaxedCsv fadenheft -Path $script:multi -Count -NoSave
+        $c.Hits | Should -Be 3
+        "$c" | Should -Match '^3 Treffer in 3 Dateien'
+        "$c" | Should -Not -Match 'personen'
+        (Search-RelaxedCsv fadenheft -Path $script:multi -Filter *-schlank.csv -Count -NoSave).Hits | Should -Be 2
+        (Search-RelaxedCsv fadenheft -Path $script:multi -Include *-voll.csv, *-2025-* -Count -NoSave).Hits | Should -Be 2
+    }
+
+    It "warns for a path that does not exist, throws when nothing is left" {
+        $c = Search-RelaxedCsv fadenheft -Path (Join-Path $script:multi "gibtsnicht.csv"), $script:multi -Count -NoSave -WarningVariable w -WarningAction SilentlyContinue
+        $c.Hits | Should -Be 3
+        "$w" | Should -Match 'Nicht gefunden'
+        { Search-RelaxedCsv x -Path (Join-Path $script:multi "nix*.csv") -NoSave } | Should -Throw "*CSV not found*"
+    }
+
+    It "-Columns shows the header, files with the same header grouped" {
+        $t = Search-RelaxedCsv -Columns -Path $script:multi -Filter pp-*
+        ($t.Trim() -split "`n").Count | Should -Be 2
+        $t | Should -Match '(?m)^pp-auftraege-2025-schlank.csv, pp-auftraege-2026-schlank.csv \(3 Spalten\): Auftragsnummer, Art, Beschr'
+        $t | Should -Match '(?m)^pp-auftraege-2026-voll.csv \(4 Spalten\)'
+    }
+
+    It "one warning for all missing columns, not one per file" {
+        Search-RelaxedCsv fadenheft -Path $script:multi -Select Auftragsnummer, Extra, Kalk_X -AsText -NoSave -WarningVariable w -WarningAction SilentlyContinue | Out-Null
+        @($w).Count | Should -Be 1
+        "$w" | Should -Match "'Kalk_X' \(in 3 Datei"
+        "$w" | Should -Match "'Extra' \(in 2 Datei"
+    }
+
+    It "unknown -Column / -SortBy in every file: warning with similar names" {
+        @(Search-RelaxedCsv x -Column Artikel -Path $script:multi -Filter pp-* -NoSave -WarningVariable w -WarningAction SilentlyContinue).Count | Should -Be 0
+        "$w" | Should -Match "'Artikel'.*Ähnlich: Artikel -> Art"
+        Search-RelaxedCsv fadenheft -SortBy Auflage -Path $script:multi -NoSave -WarningVariable w2 -WarningAction SilentlyContinue | Out-Null
+        "$w2" | Should -Match "'Auflage'"
+    }
+
+    It "-Quiet leaves out the head line, -MaxCellChars cuts long cells" {
+        $t = Search-RelaxedCsv pappband -Path $script:multi -AsText -Quiet -MaxCellChars 10 -NoSave
+        $t | Should -Not -Match '# Search-RelaxedCsv'
+        $t | Should -Match ("(?m)^3\t2\tPappband\txxxxxxxxx" + [char]0x2026 + "\r?$")
+    }
+
+    It "head line: -Where shortened" {
+        $t = Search-RelaxedCsv -Where { $_.Art -eq "Fadenheft" -and $_.Beschr -ne "das ist ein sehr langer Text, den keiner im Kopf braucht" } -Path $script:multi -AsText -NoSave
+        ($t -split "`n")[0].Length | Should -BeLessThan 160
+        $t | Should -Match '\.\.\."'
     }
 }

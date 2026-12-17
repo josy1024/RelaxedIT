@@ -26,11 +26,14 @@ Search-RelaxedCsv zoombox -Path .\traindata -AsText              # Volltext, gan
 # große Exporte (Agenten): erst zählen, dann eng + wenige Spalten
 $env:RelaxedIT_NoSave = 1                                        # Agenten-Lauf: nix in den Kontextspeicher
 $env:RelaxedIT_CsvIdColumn = "Auftragsnummer,P_Nummern"
-Search-RelaxedCsv "Müller", "Broschüre" -All -Count -Path .\export.csv -AsText
+Search-RelaxedCsv -Columns -Path .\export.csv                       # welche Spalten gibt es
+Search-RelaxedCsv "Müller", "Broschüre" -All -Count -Path .\pp-auftraege-20*-schlank.csv   # "N Treffer in M Dateien"
 Search-RelaxedCsv "Müller", "Broschüre" -All -Path .\export.csv -Select Auftragsnummer,Auftragsbezeichnung,DB1 -AsText
 Search-RelaxedCsv -Id 4711 -Path .\export.csv -Select Auftragsnummer,Kalk_* -AsText
 Search-RelaxedCsv -Path .\export.csv -Where { (ConvertTo-RelaxedNumber $_.PKZ_Prz) -gt 30 } -SortBy DB1 -Descending -Top 10 -Select Auftragsnummer,DB1,PKZ_Prz -AsText
 Search-RelaxedCsv -Line 1234 -Path .\export.csv -AsText           # eine Zeile komplett
+Search-RelaxedCsv -Path .\export -Filter *-schlank.csv -Where 'Kalk_Auflage -le 400' -Select Auftragsnummer,Kalk_Auflage -AsText -Quiet
+Search-RelaxedCsv 'fadenheft|pappband' -Regex -Count -Path .\export.csv   # ohne -Regex ist | Text (Warnung)
 ```
 
 * Datei als Start: folgt `[text](x.md)` und `[[x]]` bis `-Depth` (Default 2). Web-Links werden ignoriert.
@@ -44,7 +47,10 @@ Search-RelaxedCsv -Line 1234 -Path .\export.csv -AsText           # eine Zeile k
 
 * Search-RelaxedCsv streamt die Datei (kein Import-Csv), filtert die Rohzeile mit `IndexOf` vor und parst nur Treffer. 8 MB / 155 Spalten: 0,2 s statt 5,5 s.
   Filter (alle zusammen = und): Begriffe (oder, `-All` = und), `-Column` (`-Exact`), `-Id` (`-IdColumn`), `-Line`, `-Where { }`.
-  Dann `-SortBy`/`-Descending`/`-Top`, `-Select` (Wildcards), `-Count` nur zählen. `-AsText` = TSV mit Zeilennummer, gekappt bei `-MaxRows`/`-MaxChars`.
+  Begriffe sind Text, mit `-Regex` ein Regex. `-Where` auch als String (`'Kalk_Auflage -le 400'`, Zahlen mit Komma ok).
+  Dann `-SortBy`/`-Descending`/`-Top`, `-Select` (Wildcards), `-Count` = eine Zeile "N Treffer in M Dateien", `-Columns` = nur Spaltennamen.
+  `-Path` nimmt mehrere Dateien/Ordner und Wildcards, Ordner mit `-Filter` (Default `*.csv`).
+  `-AsText` = TSV mit Zeilennummer, gekappt bei `-MaxRows`/`-MaxChars`/`-MaxCellChars`, `-Quiet` ohne Kopfzeile.
   Zellen mit Zeilenumbruch ok, Encoding BOM / UTF-8 / sonst Windows-1252 (`-Encoding`). Zahlen mit Komma: `ConvertTo-RelaxedNumber`. Beispiele mit Ausgabe: [docs/RelaxedIT.Search-Beispiele.md](../../docs/RelaxedIT.Search-Beispiele.md).
 
 Geplant: Search-RelaxedJson.
