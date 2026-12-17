@@ -24,7 +24,7 @@ Search-RelaxedCsv -Id 42 -Path .\traindata\MOCK_DATA.csv -AsText
 ```
 
 ```text
-# Search-RelaxedCsv "id=42" | 1 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata\MOCK_DATA.csv (Id)
+# Search-RelaxedCsv "id=42" | 1 Zeilen in 1 Datei | MOCK_DATA.csv (Id)
 
 ## MOCK_DATA.csv
 Zeile	id	first_name	last_name	email	gender	ip_address
@@ -59,7 +59,7 @@ Search-RelaxedCsv kim -Column first_name -Path .\traindata\MOCK_DATA.csv -AsText
 ```
 
 ```text
-# Search-RelaxedCsv "kim" | 1 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata\MOCK_DATA.csv (Spalte first_name)
+# Search-RelaxedCsv "kim" | 1 Zeilen in 1 Datei | MOCK_DATA.csv (Spalte first_name)
 
 ## MOCK_DATA.csv
 Zeile	id	first_name	last_name	email	gender	ip_address
@@ -79,7 +79,7 @@ Search-RelaxedCsv zoombox -Path .\traindata -AsText
 ```
 
 ```text
-# Search-RelaxedCsv "zoombox" | 3 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata (Volltext)
+# Search-RelaxedCsv "zoombox" | 3 Zeilen in 1 Datei | 2 Dateien (Volltext)
 
 ## MOCK_DATA_SW.csv
 Zeile	id	company	email	name	version
@@ -95,7 +95,7 @@ Search-RelaxedCsv Female -Column gender -Exact -Path .\traindata\MOCK_DATA.csv -
 ```
 
 ```text
-# Search-RelaxedCsv "Female" | 46 Zeilen in 1 Dateien | Quelle: ...\MOCK_DATA.csv (Spalte gender)
+# Search-RelaxedCsv "Female" | 46 Zeilen in 1 Datei | MOCK_DATA.csv (Spalte gender)
 
 ## MOCK_DATA.csv
 Zeile	id	first_name	last_name	email	gender	ip_address
@@ -111,14 +111,15 @@ Reihenfolge, die sich bewährt: erst zählen, dann eng suchen, nur die Spalten h
 
 ```powershell
 # 1. wie breit ist die Suche?
-Search-RelaxedCsv flowdesk -Count -Path .\traindata -AsText
+Search-RelaxedCsv flowdesk -Count -Path .\traindata
 ```
 
 ```text
-# Search-RelaxedCsv "flowdesk" | 14 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata (Volltext, Count)
-14	MOCK_DATA_SW.csv
-0	MOCK_DATA.csv
+14 Treffer in 1 Datei ("flowdesk", Volltext; 2 Dateien durchsucht)
 ```
+
+`-Count` gibt immer eine Zeile mit der Zahl, auch ohne `-AsText`. Bei Treffern in mehreren Dateien kommt je Datei eine Zeile dazu,
+Dateien ohne Treffer fehlen. Im Skript: `(Search-RelaxedCsv ... -Count).Hits`, `.Files`, `.PerFile`.
 
 ```powershell
 # 2. alle Begriffe müssen passen (-All), nur ein paar Spalten (-Select, Wildcards gehen: Kalk_*)
@@ -126,7 +127,7 @@ Search-RelaxedCsv zoombox, flowdesk -All -Path .\traindata -Select id,company,na
 ```
 
 ```text
-# Search-RelaxedCsv "zoombox", "flowdesk" | 1 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata (Volltext, alle)
+# Search-RelaxedCsv "zoombox", "flowdesk" | 1 Zeilen in 1 Datei | 2 Dateien (Volltext, alle)
 
 ## MOCK_DATA_SW.csv
 Zeile	id	company	name
@@ -139,7 +140,7 @@ Search-RelaxedCsv -Line 444 -Path .\traindata\MOCK_DATA_SW.csv -AsText
 ```
 
 ```text
-# Search-RelaxedCsv "zeile=444" | 1 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata\MOCK_DATA_SW.csv (Zeile)
+# Search-RelaxedCsv "zeile=444" | 1 Zeilen in 1 Datei | MOCK_DATA_SW.csv (Zeile)
 
 ## MOCK_DATA_SW.csv
 Zeile	id	company	email	name	version
@@ -153,7 +154,7 @@ Search-RelaxedCsv -Path .\traindata\MOCK_DATA_SW.csv -Where { $_.company -eq "Zo
 ```
 
 ```text
-# Search-RelaxedCsv "where $_.company -eq "Zoombox"" | 3 Zeilen in 1 Dateien | Quelle: C:\repos\RelaxedIT\traindata\MOCK_DATA_SW.csv (Where)
+# Search-RelaxedCsv "where $_.company -eq "Zoombox"" | 3 Zeilen in 1 Datei | MOCK_DATA_SW.csv (Where)
 
 ## MOCK_DATA_SW.csv
 Zeile	id	name	version
@@ -185,6 +186,66 @@ Gemessen mit einem Export wie bei den Aufträgen (8 MB, 12.000 Zeilen, 155 Spalt
 
 Warum schnell: die Datei wird Zeile für Zeile gestreamt, die Rohzeile mit `IndexOf` vorgefiltert, geparst werden nur Kopfzeile und Kandidaten.
 `-Where` bekommt nur die Spalten, die der Scriptblock per `$_.Name` anspricht.
+
+## 3b. Was Agenten oft falsch machen (Feedback aus echten Läufen)
+
+Begriffe sind Text, kein Regex. `'a|b'` sucht wörtlich nach "a|b" und warnt:
+
+```powershell
+Search-RelaxedCsv 'zoombox|flowdesk' -Count -Path .\traindata
+```
+
+```text
+WARNING: Pattern ist Text, kein Regex: '|' wird wörtlich gesucht. Mehrere Begriffe als Array: 'zoombox','flowdesk' (oder -Regex).
+0 Treffer in 0 Dateien ("zoombox|flowdesk", Volltext; 2 Dateien durchsucht)
+Hinweis: Pattern ist Text, kein Regex: '|' wird wörtlich gesucht. Mehrere Begriffe als Array: 'zoombox','flowdesk' (oder -Regex).
+```
+
+Richtig: `Search-RelaxedCsv zoombox, flowdesk ...` oder `Search-RelaxedCsv 'zoombox|flowdesk' -Regex ...` (beides 16 Treffer).
+`-Query` geht als Alias für den Begriff.
+
+Mehrere Dateien auf einmal, Wildcards gehen, Ordner mit `-Filter`:
+
+```powershell
+Search-RelaxedCsv Fadenheft -Count -Path .\pp-auftraege-20*-schlank.csv
+Search-RelaxedCsv Fadenheft -Count -Path .\2025, .\2026 -Filter *-schlank.csv
+```
+
+Welche Spalten gibt es? `-Columns` liest nur die Kopfzeile, gleiche Köpfe werden zusammengefasst:
+
+```powershell
+Search-RelaxedCsv -Columns -Path .\traindata
+```
+
+```text
+MOCK_DATA_SW.csv (5 Spalten): id, company, email, name, version
+MOCK_DATA.csv (6 Spalten): id, first_name, last_name, email, gender, ip_address
+```
+
+Fehlende Spalten kommen als eine Warnung je Aufruf, mit Vorschlag:
+
+```text
+WARNING: Spalte fehlt: 'mail' (in 2 Datei(en) mit Treffern). Ähnlich: mail -> email (-Columns zeigt alle)
+```
+
+`-Where` als String, Zahlen mit Komma werden selbst umgewandelt (leere Zellen sind kein Treffer).
+`-Quiet` lässt die Kopfzeile weg, `-MaxCellChars 80` kürzt lange Textspalten mit "…":
+
+```powershell
+Search-RelaxedCsv -Path .\export.csv -Where 'Kalk_Auflage -le 400 -and Kunde -like *GmbH*' -Select Auftragsnummer,Kalk_Auflage,Beschr_Text -MaxCellChars 80 -AsText -Quiet
+Search-RelaxedCsv -Path .\traindata\MOCK_DATA_SW.csv -Where 'company -eq Zoombox' -SortBy version -Descending -Select id,name,version -AsText -Quiet
+```
+
+```text
+## MOCK_DATA_SW.csv
+Zeile	id	name	version
+3	2	Solarbreeze	4.16
+444	443	Flowdesk	1.0
+712	711	Zoolab	0.1.6
+```
+
+Operatoren in der Kurzform: `-eq -ne -lt -le -gt -ge -like -notlike -match -notmatch`, verbunden mit `-and` / `-or`.
+Alles andere wird als normaler PowerShell-Ausdruck mit `$_` genommen.
 
 ### Alternative: Search-RelaxedText auf CSV
 
@@ -234,6 +295,6 @@ Show-RelaxedContext -List
 ## Sonstiges
 
 * Trennzeichen wird aus der Kopfzeile erkannt: `,` `;` (deutsches Excel) oder Tab. `-Delimiter` übersteuert.
-* Ohne `-Path` nimmt es `$env:RelaxedIT_Csv` (Datei oder Ordner).
+* Ohne `-Path` nimmt es `$env:RelaxedIT_Csv` (Datei oder Ordner, mehrere mit `;` getrennt).
 * Zellen mit Zeilenumbruch in Anführungszeichen sind ein Datensatz. `Zeile` ist die Zeile, in der er anfängt. In `-AsText` steht der Umbruch als `\n`.
 * Encoding: BOM gewinnt. Ohne BOM UTF-8, wenn das erste MB gültiges UTF-8 ist, sonst Windows-1252 (PrintPlus, Excel "CSV (Trennzeichen-getrennt)"). `-Encoding UTF8` / `-Encoding 1252` erzwingt es. `-Verbose` zeigt, was genommen wurde.

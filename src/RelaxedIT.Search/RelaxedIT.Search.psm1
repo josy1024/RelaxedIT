@@ -524,20 +524,28 @@ function Search-RelaxedCsv
         and parses only the header and the candidate rows. 10 MB / 155 columns: well under a second, little RAM.
 
         Filters, all case insensitive, all must match (and):
-          * Pattern            full text over the row; several patterns = or, with -All = and
+          * Pattern            full text over the row, LITERAL (no regex); several patterns = or, with -All = and.
+                               'a|b' searches for the text "a|b" (warning). Several words: 'a','b'. Regex: -Regex.
           * -Column x          pattern only in this column (-Exact: whole cell)
           * -Id 42             exact match in the id column (-IdColumn, $env:RelaxedIT_CsvIdColumn, "id", else the first column)
           * -Line 120          the record that starts at this line of the file (header = line 1)
-          * -Where { ... }     scriptblock on the parsed row, e.g. { (ConvertTo-RelaxedNumber $_.PKZ_Prz) -gt 30 }
+          * -Where { ... }     scriptblock on the parsed row. Cells are text, numbers with decimal comma need
+                               ConvertTo-RelaxedNumber: { (ConvertTo-RelaxedNumber $_.PKZ_Prz) -gt 30 }
+                               Short form as string, numbers converted for you: -Where 'Kalk_Auflage -le 400 -and Kunde -like *GmbH*'
         Then -SortBy / -Descending / -Top, then -Select picks the output columns (wildcards ok: Kalk_*).
-        -Count only counts per file.
+        -Count gives one line "N Treffer in M Dateien" (+ one line per file with hits, when there are several).
+        -Columns shows only the column names (one line per kind of header).
+
+        -Path takes files, folders and wildcards, several at once: -Path .\pp-auftraege-20*-schlank.csv, .\alt
+        Folders are searched recursively for -Filter (default *.csv, e.g. -Filter *-schlank.csv).
 
         Cells with line breaks inside quotes are one record. Line = the line where the record starts.
         Encoding: BOM wins; without BOM UTF-8 if valid, else Windows-1252 (PrintPlus, Excel "CSV (Trennzeichen-getrennt)").
         -Encoding forces one (UTF8, 1252, ...). Delimiter , ; or tab is detected from the header.
 
         Without -AsText you get objects (like Import-Csv). With -AsText a compact TSV block per file:
-        "Zeile<TAB>col1<TAB>col2", capped at -MaxRows and -MaxChars. Get one full row later with -Line <n>.
+        "Zeile<TAB>col1<TAB>col2", capped at -MaxRows, -MaxChars and -MaxCellChars. Get one full row later with -Line <n>.
+        -Quiet leaves out the "# Search-RelaxedCsv ..." head line.
 
         The search is stored in the context (Show-RelaxedContext) unless -NoSave, $env:RelaxedIT_NoSave=1
         or an agent shell ($env:CLAUDECODE=1; $env:RelaxedIT_NoSave=0 saves anyway).
@@ -552,15 +560,31 @@ function Search-RelaxedCsv
         Search-RelaxedCsv "Kunde X" -Path .\export.csv -IdColumn Auftragsnummer -Select Auftragsnummer,Auftragsbezeichnung,DB1 -SortBy DB1 -Descending -Top 10 -AsText
     .EXAMPLE
         Search-RelaxedCsv -Line 1234 -Path .\export.csv -AsText                       # one full row
+    .EXAMPLE
+        Search-RelaxedCsv "Fadenheft" -Count -Path .\pp-auftraege-202*-schlank.csv    # 12 Treffer in 2 Dateien
+    .EXAMPLE
+        Search-RelaxedCsv "Pappband" -Path .\export -Filter *-schlank.csv -Where 'Kalk_Auflage -le 400' -Select Auftragsnummer,Kalk_Auflage -AsText
+    .EXAMPLE
+        Search-RelaxedCsv -Columns -Path .\export.csv                                 # column names only
+    .EXAMPLE
+        Search-RelaxedCsv 'fadenh(eft|eftung)' -Regex -Path .\export.csv -Count
     #>
     [CmdletBinding()]
     param (
-        # text to look for (or, with -All: and); not needed with -Id, -Line, -Where or -Count
+        # text to look for, literal (or, with -All: and); several words as array: 'a','b'. Not needed with -Id, -Line, -Where, -Count, -Columns
         [Parameter(Position = 0)]
+        [Alias("Query")]
         [string[]]$Pattern = @(),
 
-        # CSV file or folder; default $env:RelaxedIT_Csv
-        [string]$Path,
+        # CSV files and/or folders, wildcards ok (pp-auftraege-20*-schlank.csv); default $env:RelaxedIT_Csv
+        [string[]]$Path,
+
+        # file names searched in folders, wildcards (default *.csv), e.g. *-schlank.csv
+        [Alias("Include")]
+        [string[]]$Filter = @("*.csv"),
+
+        # pattern is a .NET regex (case insensitive), e.g. 'fadenheft|klebebindung'
+        [switch]$Regex,
 
         # exact match in the id column
         [string[]]$Id,
@@ -580,8 +604,9 @@ function Search-RelaxedCsv
         # only these lines (start line of the record, header = 1)
         [int[]]$Line,
 
-        # filter on the parsed row ($_), after the pattern
-        [scriptblock]$Where,
+        # filter on the parsed row ($_), after the pattern. Cells are text: { (ConvertTo-RelaxedNumber $_.Kalk_Auflage) -le 400 }.
+        # Or a string 'Kalk_Auflage -le 400 -and Kunde -like *GmbH*' (numbers converted with ConvertTo-RelaxedNumber)
+        [object]$Where,
 
         # sort the hits by these columns (numbers are sorted as numbers, 30,5 too)
         [string[]]$SortBy,
@@ -595,8 +620,11 @@ function Search-RelaxedCsv
         # output only these columns (wildcards ok)
         [string[]]$Select,
 
-        # only the number of hits per file
+        # only the number of hits: one line "N Treffer in M Dateien" (.Hits / .Files / .PerFile for scripts)
         [switch]$Count,
+
+        # only the column names of the files, one line per kind of header
+        [switch]$Columns,
 
         # , ; or tab; default: detected from the header
         [string]$Delimiter,
@@ -610,22 +638,95 @@ function Search-RelaxedCsv
         # -AsText: hard limit for the whole text (and $env:RelaxedIT_Kontext)
         [int]$MaxChars = 6000,
 
+        # -AsText: cut every cell after this many chars ("…"), 0 = off. Good for long text columns (Beschr_*)
+        [int]$MaxCellChars = 0,
+
         # compact TSV text for an LLM (line number + columns) instead of objects
         [switch]$AsText,
+
+        # -AsText / -Count: no "# Search-RelaxedCsv ..." head line
+        [switch]$Quiet,
 
         # do not store this search in the context (same as $env:RelaxedIT_NoSave=1)
         [switch]$NoSave
     )
 
-    if (-not $Path) { $Path = $env:RelaxedIT_Csv }
+    if (-not $Path) { $Path = @($env:RelaxedIT_Csv -split ';' | Where-Object { $_ }) }
     if (-not $Path) { throw "No CSV: use -Path or set `$env:RelaxedIT_Csv (file or folder)." }
-    if (-not (Test-Path -LiteralPath $Path)) { throw "CSV not found: $Path" }
     $Pattern = @($Pattern | Where-Object { $_ })
-    if (-not $Id -and $Pattern.Count -eq 0 -and -not $Line -and -not $Where -and -not $Count) { throw "Nothing to search: give a pattern, -Id, -Line, -Where or -Count." }
+    if (-not $Id -and $Pattern.Count -eq 0 -and -not $Line -and -not $Where -and -not $Count -and -not $Columns) { throw "Nothing to search: give a pattern, -Id, -Line, -Where, -Count or -Columns." }
     if (-not $IdColumn -and $env:RelaxedIT_CsvIdColumn) { $IdColumn = @($env:RelaxedIT_CsvIdColumn -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-    $source = (Resolve-Path -LiteralPath $Path).ProviderPath
-    if (Test-Path -LiteralPath $source -PathType Leaf) { $csvFiles = @($source) }
-    else { $csvFiles = @(Get-ChildItem -LiteralPath $source -Recurse -File -Filter *.csv | Sort-Object FullName | ForEach-Object { $_.FullName }) }
+
+    # -------- files: several paths, files and/or folders, wildcards; folders recursive with -Filter
+    $csvList = [System.Collections.Generic.List[string]]::new()
+    $seenFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $missingPaths = @()
+    foreach ($p in $Path)
+    {
+        if (Test-Path -LiteralPath $p) { $items = @(Get-Item -LiteralPath $p -Force) }
+        elseif ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($p)) { $items = @(Get-Item -Path $p -Force -ErrorAction SilentlyContinue) }
+        else { $items = @() }
+        if ($items.Count -eq 0) { $missingPaths += $p; continue }
+        foreach ($it in ($items | Sort-Object FullName))
+        {
+            if ($it.PSIsContainer)
+            {
+                $found = @(Get-ChildItem -LiteralPath $it.FullName -Recurse -File | Where-Object { $n = $_.Name; @($Filter | Where-Object { $n -like $_ }).Count -gt 0 } | Sort-Object FullName)
+                foreach ($f in $found) { if ($seenFiles.Add($f.FullName)) { $csvList.Add($f.FullName) } }
+            }
+            elseif ($seenFiles.Add($it.FullName)) { $csvList.Add($it.FullName) }
+        }
+    }
+    if ($csvList.Count -eq 0) { throw "CSV not found: $($Path -join ', ')" }
+    if ($missingPaths.Count -gt 0) { Write-Warning ("Nicht gefunden: " + ($missingPaths -join ', ')) }
+    $csvFiles = $csvList.ToArray()
+    $source = $Path -join ', '
+    if ($csvFiles.Count -eq 1) { $sourceShort = Split-Path -Leaf $csvFiles[0] } else { $sourceShort = "$($csvFiles.Count) Dateien" }
+
+    # -------- 'a|b' without -Regex: literal, agents often expect regex
+    $pipeHint = $null
+    if (-not $Regex -and @($Pattern | Where-Object { $_.IndexOf('|') -ge 0 }).Count -gt 0)
+    {
+        $parts = @($Pattern | ForEach-Object { $_ -split '\|' } | Where-Object { $_ } | ForEach-Object { "'$_'" })
+        $pipeHint = "Pattern ist Text, kein Regex: '|' wird wörtlich gesucht. Mehrere Begriffe als Array: $($parts -join ',') (oder -Regex)."
+        Write-Warning $pipeHint
+    }
+    $rx = $null
+    if ($Regex -and $Pattern.Count -gt 0)
+    {
+        $rxOpt = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Compiled'
+        $rxRaw = @($Pattern | ForEach-Object { New-Object regex ($_, $rxOpt) })
+        if ($Exact) { $rx = @($Pattern | ForEach-Object { New-Object regex ("^(?:$_)$", $rxOpt) }) } else { $rx = $rxRaw }
+        # anchors (^ $ \A \z \b at a cell edge ...) mean something else on the raw line: then no raw prefilter
+        $rxPrefilter = @($Pattern | Where-Object { $_ -match '[\^\$]|\\[AzZGbB]' }).Count -eq 0
+    }
+
+    # -------- -Where: scriptblock, or string short form 'Col -op value -and Col2 -op value2'
+    $whereText = $null
+    if ($null -ne $Where -and $Where -isnot [scriptblock])
+    {
+        $whereText = ("" + $Where).Trim()
+        $ops = 'eq|ne|lt|le|gt|ge|like|notlike|match|notmatch'
+        $partsW = @([regex]::Split($whereText, '\s+(-and|-or)\s+', 'IgnoreCase'))
+        $code = @()
+        $simple = $true
+        foreach ($pw in $partsW)
+        {
+            if ($pw -match '^-(and|or)$') { $code += $pw.ToLower(); continue }
+            $mw = [regex]::Match($pw, "^\s*['""]?([^\s'""\$]+)['""]?\s+-($ops)\s+(.*?)\s*$", 'IgnoreCase')
+            if (-not $mw.Success) { $simple = $false; break }
+            $colW = $mw.Groups[1].Value.Replace("'", "''"); $opW = $mw.Groups[2].Value.ToLower(); $valW = $mw.Groups[3].Value.Trim().Trim("'", '"')
+            $numW = $null
+            if ($opW -in @('eq', 'ne', 'lt', 'le', 'gt', 'ge')) { $numW = ConvertTo-RelaxedNumber $valW }
+            # empty / text cell -> no hit ($null -le 400 would be true)
+            if ($null -ne $numW) { $code += "(`$null -ne (`$w$($code.Count) = ConvertTo-RelaxedNumber `$_.'$colW') -and `$w$($code.Count) -$opW $($numW.ToString([System.Globalization.CultureInfo]::InvariantCulture)))" }
+            else { $code += "(`$_.'$colW' -$opW '$($valW.Replace("'", "''"))')" }
+        }
+        if ($simple) { $Where = [scriptblock]::Create($code -join ' ') }
+        else { $Where = [scriptblock]::Create($whereText) }
+        Write-Verbose "-Where: $Where"
+    }
+    elseif ($null -ne $Where) { $whereText = $Where.ToString().Trim() }
 
     $ic = [System.StringComparison]::OrdinalIgnoreCase
     $qc = [char]34      # IndexOf with a [char] is ordinal; IndexOf('"') with a string is culture aware and ~10x slower
@@ -703,11 +804,29 @@ function Search-RelaxedCsv
     $perFile = [System.Collections.Generic.List[object]]::new()   # @{ File; Names; OutNames; Count; Encoding }
     $mode = @()
     if ($Id) { $mode += "Id" }
-    if ($Pattern.Count -gt 0) { if ($Column) { $mode += "Spalte $Column" } else { $mode += "Volltext" }; if ($All -and $Pattern.Count -gt 1) { $mode += "alle" } }
+    if ($Pattern.Count -gt 0) { if ($Column) { $mode += "Spalte $Column" } else { $mode += "Volltext" }; if ($Regex) { $mode += "Regex" }; if ($All -and $Pattern.Count -gt 1) { $mode += "alle" } }
     if ($Line) { $mode += "Zeile" }
     if ($Where) { $mode += "Where" }
     if ($Count) { $mode += "Count" }
     $mode = $mode -join ", "
+
+    # missing columns: collected, one warning per call (a folder of mixed CSVs gave one line per column and file)
+    $missAll = [ordered]@{}       # column -> number of files without it (-Column, -IdColumn, -Where): warn if missing everywhere
+    $missSelect = [ordered]@{}    # -Select column -> file names with hits but without it
+    $similarCols = [ordered]@{}   # column -> similar names
+    $columnInfo = [System.Collections.Generic.List[object]]::new()
+    function Add-Similar ([string]$Col, [string[]]$Names)
+    {
+        $key = $Col.Trim('*').Split('_')[0]
+        if (-not $key) { return }
+        if (-not $similarCols.Contains($Col)) { $similarCols[$Col] = [System.Collections.Generic.List[string]]::new() }
+        foreach ($x in @($Names | Where-Object { $_ -like "*$key*" -or ($_.Length -ge 3 -and $key -like "*$_*") })) { if (-not $similarCols[$Col].Contains($x) -and $similarCols[$Col].Count -lt 10) { $similarCols[$Col].Add($x) } }
+    }
+    function Add-MissAll ([string]$Col, [string[]]$Names)
+    {
+        if ($missAll.Contains($Col)) { $missAll[$Col]++ } else { $missAll[$Col] = 1 }
+        Add-Similar $Col $Names
+    }
 
     foreach ($file in $csvFiles)
     {
@@ -762,27 +881,33 @@ function Search-RelaxedCsv
                         while (-not $seen.Add($n)) { $j++; $n = "${base}_$j" }
                         $names[$k] = $n
                     }
+                    if ($Columns)
+                    {
+                        $columnInfo.Add([pscustomobject]@{ File = $file; Names = $names; Delimiter = $d })
+                        $skip = $true; break
+                    }
                     if ($Id)
                     {
                         foreach ($c in @($IdColumn) + @("id")) { if ($c -and ($names -contains $c)) { $idCol = @($names | Where-Object { $_ -eq $c })[0]; break } }
                         if (-not $idCol)
                         {
-                            if ($IdColumn) { Write-Verbose "id column '$($IdColumn -join ', ')' not in $file"; $skip = $true; break }
+                            if ($IdColumn) { Write-Verbose "id column '$($IdColumn -join ', ')' not in $file"; Add-MissAll ($IdColumn -join '/') $names; $skip = $true; break }
                             $idCol = $names[0]
                         }
                     }
                     if ($Column)
                     {
                         $colIdx = [Array]::FindIndex([string[]]$names, [Predicate[string]] { param($x) [string]::Equals($x, $Column, [System.StringComparison]::OrdinalIgnoreCase) })
-                        if ($colIdx -lt 0) { Write-Verbose "column '$Column' not in $file ($($names -join ', '))"; $skip = $true; break }
+                        if ($colIdx -lt 0) { Write-Verbose "column '$Column' not in $file"; Add-MissAll $Column $names; $skip = $true; break }
                     }
                     # pattern without delimiter / quote / line break: raw hit = cell hit, no cell check needed
-                    $needCellCheck = [bool]($Exact -or $colIdx -ge 0)
+                    $needCellCheck = [bool]($Exact -or $colIdx -ge 0 -or $Regex)
                     foreach ($p in $Pattern) { if ($p.IndexOf($d) -ge 0 -or $p.IndexOf($qc) -ge 0 -or $p.IndexOf([char]10) -ge 0) { $needCellCheck = $true } }
                     $whereIdx = $null
                     if ($null -ne $whereCols)
                     {
                         $whereIdx = @($whereCols | ForEach-Object { $wc = $_; [Array]::FindIndex([string[]]$names, [Predicate[string]] { param($x) [string]::Equals($x, $wc, [System.StringComparison]::OrdinalIgnoreCase) }) })
+                        for ($k = 0; $k -lt $whereCols.Count; $k++) { if ($whereIdx[$k] -lt 0) { Add-MissAll $whereCols[$k] $names } }
                     }
                     continue
                 }
@@ -798,12 +923,12 @@ function Search-RelaxedCsv
                     foreach ($x in $idArr) { if ($raw.IndexOf($x, $ic) -ge 0) { $any = $true; break } }
                     if (-not $any) { continue }
                 }
-                if ($Pattern.Count -gt 0)
+                if ($Pattern.Count -gt 0 -and (-not $rx -or $rxPrefilter))
                 {
                     $ok = $All
-                    foreach ($p in $Pattern)
+                    for ($pi = 0; $pi -lt $Pattern.Count; $pi++)
                     {
-                        $in = $raw.IndexOf($p, $ic) -ge 0
+                        if ($rx) { $in = $rxRaw[$pi].IsMatch($raw) } else { $in = $raw.IndexOf($Pattern[$pi], $ic) -ge 0 }
                         if ($All -and -not $in) { $ok = $false; break }
                         if (-not $All -and $in) { $ok = $true; break }
                     }
@@ -821,12 +946,14 @@ function Search-RelaxedCsv
                 {
                     if ($colIdx -ge 0) { $check = @(if ($colIdx -lt $cells.Count) { $cells[$colIdx] } else { "" }) } else { $check = $cells }
                     $ok = $All
-                    foreach ($p in $Pattern)
+                    for ($pi = 0; $pi -lt $Pattern.Count; $pi++)
                     {
+                        $p = $Pattern[$pi]
                         $in = $false
                         foreach ($c in $check)
                         {
-                            if ($Exact) { if ([string]::Equals(("" + $c).Trim(), $p, $ic)) { $in = $true; break } }
+                            if ($rx) { $cv = "" + $c; if ($Exact) { $cv = $cv.Trim() }; if ($rx[$pi].IsMatch($cv)) { $in = $true; break } }
+                            elseif ($Exact) { if ([string]::Equals(("" + $c).Trim(), $p, $ic)) { $in = $true; break } }
                             elseif (("" + $c).IndexOf($p, $ic) -ge 0) { $in = $true; break }
                         }
                         if ($All -and -not $in) { $ok = $false; break }
@@ -870,10 +997,9 @@ function Search-RelaxedCsv
                 if ($m.Count -eq 0 -and $fileCount -gt 0)
                 {
                     # only for files with hits, a folder of mixed CSVs would warn for every file otherwise
-                    $similar = @($names | Where-Object { $_ -like "*$($s.Trim('*').Split('_')[0])*" } | Select-Object -First 10)
-                    $msg = "Spalte '$s' fehlt in $(Split-Path -Leaf $file)."
-                    if ($similar.Count -gt 0) { $msg += " Ähnlich: " + ($similar -join ', ') }
-                    Write-Warning $msg
+                    if (-not $missSelect.Contains($s)) { $missSelect[$s] = [System.Collections.Generic.List[string]]::new() }
+                    $missSelect[$s].Add((Split-Path -Leaf $file))
+                    Add-Similar $s $names
                 }
                 foreach ($x in $m) { if (-not $outNames.Contains($x)) { $outNames.Add($x) } }
             }
@@ -905,30 +1031,92 @@ function Search-RelaxedCsv
     }
     if ($Top -gt 0) { $list = @($list | Select-Object -First $Top) }
 
+    # ------------------------------------------------------------------ one warning for all missing columns
+    foreach ($sc in @($SortBy))
+    {
+        if ($sc -and $perFile.Count -gt 0 -and @($perFile | Where-Object { $_.Names -contains $sc }).Count -eq 0)
+        {
+            $missAll[$sc] = $csvFiles.Count
+            Add-Similar $sc @($perFile | ForEach-Object { $_.Names } | Select-Object -Unique)
+        }
+    }
+    $missMsg = @()
+    $nSearched = $csvFiles.Count
+    foreach ($k in $missAll.Keys) { if ($missAll[$k] -ge $nSearched) { $missMsg += "'$k'" } }
+    foreach ($k in $missSelect.Keys) { $fl = @($missSelect[$k]); $missMsg += "'$k' (in $($fl.Count) Datei(en) mit Treffern)" }
+    $missWarn = $null
+    if ($missMsg.Count -gt 0)
+    {
+        $missWarn = "Spalte fehlt: " + ($missMsg -join ', ') + "."
+        $sim = @()
+        foreach ($k in $similarCols.Keys) { if ($similarCols[$k].Count -gt 0 -and ($missMsg -match [regex]::Escape("'$k'"))) { $sim += "$k -> " + ($similarCols[$k] -join ', ') } }
+        if ($sim.Count -gt 0) { $missWarn += " Ähnlich: " + ($sim -join '; ') }
+        $missWarn += " (-Columns zeigt alle)"
+        Write-Warning $missWarn
+    }
+
+    # ------------------------------------------------------------------ -Columns: header only
+    if ($Columns)
+    {
+        $sbc = New-Object System.Text.StringBuilder
+        $groups = @($columnInfo | Group-Object { $_.Names -join [char]31 })
+        foreach ($g in $groups)
+        {
+            $fs = @($g.Group | ForEach-Object { Split-Path -Leaf $_.File })
+            $label = ($fs | Select-Object -First 3) -join ', '
+            if ($fs.Count -gt 3) { $label += " +$($fs.Count - 3)" }
+            $nm = $g.Group[0].Names
+            [void]$sbc.AppendLine(("{0} ({1} Spalten): {2}" -f $label, $nm.Count, ($nm -join ', ')))
+        }
+        $ctext = $sbc.ToString()
+        if ($ctext.Length -gt $MaxChars) { $ctext = $ctext.Substring(0, $MaxChars) + "`n... gekürzt bei $MaxChars Zeichen (-MaxChars, -Filter)`n" }
+        return $ctext
+    }
+
     # ------------------------------------------------------------------ text (TSV) for the LLM
     $what = @($Pattern)
     if ($Id) { $what += @($Id | ForEach-Object { "id=$_" }) }
     if ($Line) { $what += @($Line | ForEach-Object { "zeile=$_" }) }
-    if ($Where) { $what += "where " + $Where.ToString().Trim() }
+    if ($whereText)
+    {
+        $wt = ($whereText -replace '\s+', ' ')
+        if ($wt.Length -gt 60) { $wt = $wt.Substring(0, 57) + "..." }
+        $what += "where " + $wt
+    }
     $totalCount = ($perFile | Measure-Object -Property Count -Sum).Sum
     if (-not $totalCount) { $totalCount = 0 }
     $hitFiles = @($perFile | Where-Object { $_.Count -gt 0 })
+    $fileWord = "Dateien"; if ($hitFiles.Count -eq 1) { $fileWord = "Datei" }
     $sb = New-Object System.Text.StringBuilder
-    $shownCount = $list.Count
-    if ($Count) { $shownCount = $totalCount }
-    [void]$sb.AppendLine(("# Search-RelaxedCsv ""{0}"" | {1} Zeilen in {2} Dateien | Quelle: {3} ({4})" -f ($what -join '", "'), $shownCount, $hitFiles.Count, $source, $mode))
     $ctxHits = [System.Collections.Generic.List[object]]::new()
+    $hints = @()
+    if ($totalCount -eq 0)
+    {
+        if ($pipeHint) { $hints += $pipeHint }
+        if ($missWarn) { $hints += $missWarn }
+    }
+
     if ($Count)
     {
-        foreach ($f in $perFile) { [void]$sb.AppendLine(("{0}`t{1}" -f $f.Count, (Split-Path -Leaf $f.File))) }
+        # always one line with the number (agents read "no number" from a file list), then files with hits
+        $cParts = @()
+        if ($what.Count -gt 0) { $cParts += '"' + ($what -join '", "') + '"' }
+        $cParts += @($mode -split ', ' | Where-Object { $_ -and $_ -ne 'Count' })
+        if ($cParts.Count -eq 0) { $cParts += "alle Zeilen" }
+        [void]$sb.AppendLine(("{0} Treffer in {1} {2} ({3}; {4} durchsucht)" -f $totalCount, $hitFiles.Count, $fileWord, ($cParts -join ', '), $sourceShort))
+        if ($hitFiles.Count -gt 1) { foreach ($f in $hitFiles) { [void]$sb.AppendLine(("{0}`t{1}" -f $f.Count, (Split-Path -Leaf $f.File))) } }
+        foreach ($h in $hints) { [void]$sb.AppendLine("Hinweis: $h") }
     }
     else
     {
+        if (-not $Quiet) { [void]$sb.AppendLine(("# Search-RelaxedCsv ""{0}"" | {1} Zeilen in {2} {3} | {4} ({5})" -f ($what -join '", "'), $list.Count, $hitFiles.Count, $fileWord, $sourceShort, $mode)) }
+        if ($list.Count -eq 0) { [void]$sb.AppendLine("(keine Treffer)") }
+        foreach ($h in $hints) { [void]$sb.AppendLine("Hinweis: $h") }
         foreach ($f in $hitFiles)
         {
             $mine = @($list | Where-Object { $_.File -eq $f.File })
             if ($mine.Count -eq 0) { continue }
-            [void]$sb.AppendLine("")
+            if ($sb.Length -gt 0) { [void]$sb.AppendLine("") }
             [void]$sb.AppendLine("## " + (Split-Path -Leaf $f.File))
             if (-not $Select -and $f.Names.Count -gt 15) { [void]$sb.AppendLine("($($f.Names.Count) Spalten, -Select spart Platz)") }
             [void]$sb.AppendLine("Zeile`t" + ($f.OutNames -join "`t"))
@@ -936,7 +1124,12 @@ function Search-RelaxedCsv
             foreach ($h in $mine)
             {
                 if ($shown -ge $MaxRows) { break }
-                $vals = foreach ($n in $f.OutNames) { ("" + $h.Row.$n).Replace("`t", " ").Replace("`r", "").Replace("`n", "\n") }
+                $vals = foreach ($n in $f.OutNames)
+                {
+                    $v = ("" + $h.Row.$n).Replace("`t", " ").Replace("`r", "").Replace("`n", "\n")
+                    if ($MaxCellChars -gt 0 -and $v.Length -gt $MaxCellChars) { $v = $v.Substring(0, [Math]::Max(1, $MaxCellChars - 1)) + [char]0x2026 }
+                    $v
+                }
                 $l = "$($h.Line)`t" + (@($vals) -join "`t")
                 [void]$sb.AppendLine($l)
                 $ctxHits.Add([pscustomobject]@{ File = $f.File; Line = $h.Line; Text = $l })
@@ -946,7 +1139,7 @@ function Search-RelaxedCsv
         }
     }
     $text = $sb.ToString()
-    if ($text.Length -gt $MaxChars) { $text = $text.Substring(0, $MaxChars) + "`n... gekürzt bei $MaxChars Zeichen (-MaxChars, -Select oder enger suchen)`n" }
+    if ($text.Length -gt $MaxChars) { $text = $text.Substring(0, $MaxChars) + "`n... gekürzt bei $MaxChars Zeichen (-MaxChars, -MaxCellChars, -Select oder enger suchen)`n" }
 
     if (-not $NoSave)
     {
@@ -962,8 +1155,16 @@ function Search-RelaxedCsv
             })
     }
 
+    if ($Count)
+    {
+        # shows as the line; scripts read .Hits, .Files, .PerFile (only files with hits)
+        $o = New-Object psobject -ArgumentList $text.TrimEnd()
+        $o | Add-Member -NotePropertyName Hits -NotePropertyValue ([int]$totalCount)
+        $o | Add-Member -NotePropertyName Files -NotePropertyValue $hitFiles.Count
+        $o | Add-Member -NotePropertyName PerFile -NotePropertyValue @($hitFiles | ForEach-Object { [pscustomobject]@{ File = $_.File; Count = $_.Count } })
+        return $o
+    }
     if ($AsText) { return $text }
-    if ($Count) { return @($perFile | ForEach-Object { [pscustomobject]@{ File = $_.File; Count = $_.Count } }) }
     $out = foreach ($h in $list)
     {
         if (-not $Select) { $h.Row; continue }

@@ -10,6 +10,23 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Changed: Search-RelaxedCsv after feedback from real agent runs (for 0.1.8, 2026-12-17)
+
+Feedback: 6 agents on PrintPlus exports (47 columns, 2.5 MB). What cost them extra calls:
+
+- `'a|b'` gave 0 hits without a word: now a warning (and a "Hinweis" line in the text) that the pattern is literal,
+  with the fix (`'a','b'`). New `-Regex` for real regex (case insensitive, works with `-Column`, `-Exact`, `-All`).
+- `-Path` takes several files/folders and wildcards (`pp-auftraege-20*-schlank.csv`); folders with `-Filter`/`-Include`
+  (default `*.csv`). Missing paths: warning, error only when nothing is left. `$env:RelaxedIT_Csv` may hold several paths (`;`).
+- `-Count` always gives one line `N Treffer in M Dateien (...)`, also without `-AsText`; files without hits are left out.
+  Changed: was one object per file (also files with 0). Scripts read `.Hits`, `.Files`, `.PerFile` now.
+- head line: file name instead of full path, long `-Where` cut at 60 chars, `(keine Treffer)` when empty. `-Quiet` = no head line.
+- missing columns (`-Select`, `-Column`, `-IdColumn`, `-SortBy`, `-Where`): one warning per call with similar names,
+  not one per column and file.
+- new: `-Columns` (only the header, same headers grouped), `-MaxCellChars` (cut long cells with "…"), alias `-Query` for `-Pattern`.
+- `-Where` also as string: `'Kalk_Auflage -le 400 -and Kunde -like *GmbH*'`, numbers go through `ConvertTo-RelaxedNumber`,
+  empty cells are no hit. Help of `-Where` names `ConvertTo-RelaxedNumber`.
+
 ### Docs: Get-Help for every RelaxedIT.Search parameter, README (2026-12-15)
 
 - every parameter of the RelaxedIT.Search functions has a help line (`Get-Help Search-RelaxedCsv -Parameter *`),
