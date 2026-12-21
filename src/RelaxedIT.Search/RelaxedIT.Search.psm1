@@ -545,7 +545,12 @@ function Search-RelaxedCsv
 
         Without -AsText you get objects (like Import-Csv). With -AsText a compact TSV block per file:
         "Zeile<TAB>col1<TAB>col2", capped at -MaxRows, -MaxChars and -MaxCellChars. Get one full row later with -Line <n>.
-        -Quiet leaves out the "# Search-RelaxedCsv ..." head line.
+        -Quiet leaves out the "# Search-RelaxedCsv ..." head line. -AsText values are compact (400,0 -> 400,
+        5,5600 -> 5,56, 2026-03-31T00:00:00 -> 2026-03-31; 3 digits after the separator stay), -Compact:$false turns it off.
+        -Id values without a hit are named: "Ohne Treffer (-Id): MA142248".
+
+        Hints (| in the pattern, missing columns with the nearest names, missing paths) come once: in an agent shell
+        ($env:CLAUDECODE, override $env:RelaxedIT_Agent=1/0) with -AsText/-Count as "Hinweis:" line in the text, else as warning.
 
         The search is stored in the context (Show-RelaxedContext) unless -NoSave, $env:RelaxedIT_NoSave=1
         or an agent shell ($env:CLAUDECODE=1; $env:RelaxedIT_NoSave=0 saves anyway).
@@ -647,9 +652,25 @@ function Search-RelaxedCsv
         # -AsText / -Count: no "# Search-RelaxedCsv ..." head line
         [switch]$Quiet,
 
+        # -AsText: shorter values, 400,0 -> 400, 5,5600 -> 5,56, 2026-03-31T00:00:00 -> 2026-03-31. On by default with -AsText, -Compact:$false = cells as they are
+        [switch]$Compact,
+
         # do not store this search in the context (same as $env:RelaxedIT_NoSave=1)
         [switch]$NoSave
     )
+
+    # hints (| in pattern, missing columns, missing paths): only once. Agent shell + text output: as "Hinweis:" line in
+    # the text (the agent reads it anyway), otherwise as warning. $env:RelaxedIT_Agent=1/0 overrides CLAUDECODE.
+    $agentShell = [bool]$env:CLAUDECODE
+    if ("" + $env:RelaxedIT_Agent -match '^(1|true|yes|ja)$') { $agentShell = $true }
+    if ("" + $env:RelaxedIT_Agent -match '^(0|false|no|nein)$') { $agentShell = $false }
+    $hintsInText = $agentShell -and ($AsText -or $Count -or $Columns)
+    $notes = [System.Collections.Generic.List[string]]::new()
+    function Add-Note ([string]$Msg)
+    {
+        if ($hintsInText) { $notes.Add($Msg) } else { Write-Warning $Msg }
+    }
+    $useCompact = $AsText -and (-not $PSBoundParameters.ContainsKey('Compact') -or $Compact)
 
     if (-not $Path) { $Path = @($env:RelaxedIT_Csv -split ';' | Where-Object { $_ }) }
     if (-not $Path) { throw "No CSV: use -Path or set `$env:RelaxedIT_Csv (file or folder)." }
@@ -678,7 +699,7 @@ function Search-RelaxedCsv
         }
     }
     if ($csvList.Count -eq 0) { throw "CSV not found: $($Path -join ', ')" }
-    if ($missingPaths.Count -gt 0) { Write-Warning ("Nicht gefunden: " + ($missingPaths -join ', ')) }
+    if ($missingPaths.Count -gt 0) { Add-Note ("Nicht gefunden: " + ($missingPaths -join ', ')) }
     $csvFiles = $csvList.ToArray()
     $source = $Path -join ', '
     if ($csvFiles.Count -eq 1) { $sourceShort = Split-Path -Leaf $csvFiles[0] } else { $sourceShort = "$($csvFiles.Count) Dateien" }
@@ -689,7 +710,7 @@ function Search-RelaxedCsv
     {
         $parts = @($Pattern | ForEach-Object { $_ -split '\|' } | Where-Object { $_ } | ForEach-Object { "'$_'" })
         $pipeHint = "Pattern ist Text, kein Regex: '|' wird wörtlich gesucht. Mehrere Begriffe als Array: $($parts -join ',') (oder -Regex)."
-        Write-Warning $pipeHint
+        Add-Note $pipeHint
     }
     $rx = $null
     if ($Regex -and $Pattern.Count -gt 0)
@@ -732,6 +753,7 @@ function Search-RelaxedCsv
     $qc = [char]34      # IndexOf with a [char] is ordinal; IndexOf('"') with a string is culture aware and ~10x slower
     $idSet = $null
     if ($Id) { $idSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase); foreach ($x in $Id) { [void]$idSet.Add($x.Trim()) }; $idArr = @($idSet) }
+    $idFound = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $lineSet = $null
     if ($Line) { $lineSet = New-Object 'System.Collections.Generic.HashSet[int]'; foreach ($x in $Line) { [void]$lineSet.Add($x) } }
     $maxLine = 0
@@ -773,6 +795,25 @@ function Search-RelaxedCsv
             if ($ms[$k].Groups[1].Success) { $cells[$k] = $ms[$k].Groups[1].Value.Replace('""', '"') } else { $cells[$k] = $ms[$k].Groups[2].Value }
         }
         return , $cells
+    }
+
+    function Compress-CsvCell ([string]$V)
+    {
+        # 400,0 -> 400 | 5,5600 -> 5,56 | 2026-03-31T00:00:00 -> 2026-03-31. Exactly 3 digits after the separator
+        # stays (1.000 / 1,500 can be a thousands separator), so nothing changes its value.
+        if ($V.Length -lt 3 -or $V.Length -gt 40) { return $V }
+        $m = [regex]::Match($V, '^(-?\d+)([.,])(\d+)$')
+        if ($m.Success)
+        {
+            $frac = $m.Groups[3].Value
+            if ($frac.Length -eq 3 -and $m.Groups[1].Value.TrimStart('-').Length -le 3) { return $V }
+            $frac = $frac.TrimEnd('0')
+            if ($frac) { return $m.Groups[1].Value + $m.Groups[2].Value + $frac }
+            return $m.Groups[1].Value
+        }
+        if ($V -match '^\d{4}-\d{2}-\d{2}[T ]00:00(:00(\.0+)?)?$') { return $V.Substring(0, 10) }
+        if ($V -match '^\d{1,2}\.\d{1,2}\.\d{4} 00:00(:00)?$') { return $V.Substring(0, $V.IndexOf(' ')) }
+        return $V
     }
 
     function ConvertTo-CsvRow ([string[]]$Cells, [string[]]$Names)
@@ -817,10 +858,41 @@ function Search-RelaxedCsv
     $columnInfo = [System.Collections.Generic.List[object]]::new()
     function Add-Similar ([string]$Col, [string[]]$Names)
     {
-        $key = $Col.Trim('*').Split('_')[0]
-        if (-not $key) { return }
-        if (-not $similarCols.Contains($Col)) { $similarCols[$Col] = [System.Collections.Generic.List[string]]::new() }
-        foreach ($x in @($Names | Where-Object { $_ -like "*$key*" -or ($_.Length -ge 3 -and $key -like "*$_*") })) { if (-not $similarCols[$Col].Contains($x) -and $similarCols[$Col].Count -lt 10) { $similarCols[$Col].Add($x) } }
+        # collect all candidate names here, ranked by edit distance at the end (Get-SimilarColumn)
+        if (-not $similarCols.Contains($Col)) { $similarCols[$Col] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase) }
+        foreach ($x in $Names) { if ($similarCols[$Col].Count -lt 5000) { [void]$similarCols[$Col].Add($x) } }
+    }
+    function Get-EditDistance ([string]$A, [string]$B)
+    {
+        $A = $A.ToLowerInvariant(); $B = $B.ToLowerInvariant()
+        $prev = New-Object int[] ($B.Length + 1); $cur = New-Object int[] ($B.Length + 1)
+        for ($j = 0; $j -le $B.Length; $j++) { $prev[$j] = $j }
+        for ($i = 1; $i -le $A.Length; $i++)
+        {
+            $cur[0] = $i
+            for ($j = 1; $j -le $B.Length; $j++)
+            {
+                $cost = 1; if ($A[$i - 1] -eq $B[$j - 1]) { $cost = 0 }
+                $cur[$j] = [Math]::Min([Math]::Min($prev[$j] + 1, $cur[$j - 1] + 1), $prev[$j - 1] + $cost)
+            }
+            $tmp = $prev; $prev = $cur; $cur = $tmp
+        }
+        return $prev[$B.Length]
+    }
+    function Get-SimilarColumn ([string]$Col, [int]$Max = 3)
+    {
+        # nearest names by edit distance (typo Kalk_Auflge -> Kalk_Auflage first); a name that contains the
+        # searched one (or the other way round) also counts, e.g. Artikel -> Art
+        $key = $Col.Trim('*')
+        if (-not $key -or -not $similarCols.Contains($Col)) { return @() }
+        $limit = [Math]::Max(2, [int][Math]::Floor($key.Length * 0.4))
+        $ranked = foreach ($n in $similarCols[$Col])
+        {
+            $dist = Get-EditDistance $key $n
+            $contains = ($n.IndexOf($key, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($n.Length -ge 3 -and $key.IndexOf($n, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            if ($dist -le $limit -or $contains) { [pscustomobject]@{ Name = $n; Dist = $dist } }
+        }
+        return @($ranked | Sort-Object Dist, Name | Select-Object -First $Max | ForEach-Object { $_.Name })
     }
     function Add-MissAll ([string]$Col, [string[]]$Names)
     {
@@ -976,6 +1048,7 @@ function Search-RelaxedCsv
                     if (-not [System.Management.Automation.LanguagePrimitives]::IsTrue($Where.InvokeWithContext($null, $whereVars))) { continue }
                 }
                 $fileCount++
+                if ($idSet) { [void]$idFound.Add(("" + $cells[$idIdx]).Trim()) }
                 if (-not $Count)
                 {
                     if ($null -eq $row) { $row = ConvertTo-CsvRow $cells $names }
@@ -1049,10 +1122,15 @@ function Search-RelaxedCsv
     {
         $missWarn = "Spalte fehlt: " + ($missMsg -join ', ') + "."
         $sim = @()
-        foreach ($k in $similarCols.Keys) { if ($similarCols[$k].Count -gt 0 -and ($missMsg -match [regex]::Escape("'$k'"))) { $sim += "$k -> " + ($similarCols[$k] -join ', ') } }
+        foreach ($k in $similarCols.Keys)
+        {
+            if (-not ($missMsg -match [regex]::Escape("'$k'"))) { continue }
+            $near = @(Get-SimilarColumn $k)
+            if ($near.Count -gt 0) { $sim += "$k -> " + ($near -join ', ') }
+        }
         if ($sim.Count -gt 0) { $missWarn += " Ähnlich: " + ($sim -join '; ') }
         $missWarn += " (-Columns zeigt alle)"
-        Write-Warning $missWarn
+        Add-Note $missWarn
     }
 
     # ------------------------------------------------------------------ -Columns: header only
@@ -1068,6 +1146,7 @@ function Search-RelaxedCsv
             $nm = $g.Group[0].Names
             [void]$sbc.AppendLine(("{0} ({1} Spalten): {2}" -f $label, $nm.Count, ($nm -join ', ')))
         }
+        foreach ($n0 in $notes) { [void]$sbc.AppendLine("Hinweis: $n0") }
         $ctext = $sbc.ToString()
         if ($ctext.Length -gt $MaxChars) { $ctext = $ctext.Substring(0, $MaxChars) + "`n... gekürzt bei $MaxChars Zeichen (-MaxChars, -Filter)`n" }
         return $ctext
@@ -1090,11 +1169,17 @@ function Search-RelaxedCsv
     $sb = New-Object System.Text.StringBuilder
     $ctxHits = [System.Collections.Generic.List[object]]::new()
     $hints = @()
-    if ($totalCount -eq 0)
+    if ($idSet)
     {
-        if ($pipeHint) { $hints += $pipeHint }
-        if ($missWarn) { $hints += $missWarn }
+        # ids without a hit: say so, the agent does not have to search again (also when -Where dropped the row)
+        $idMissing = @($Id | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $idFound.Contains($_) } | Select-Object -Unique)
+        if ($idMissing.Count -gt 0)
+        {
+            $idMsg = "Ohne Treffer (-Id): " + ($idMissing -join ', ')
+            if ($AsText -or $Count) { $hints += $idMsg } else { Write-Warning $idMsg }
+        }
     }
+    foreach ($n0 in $notes) { $hints += "Hinweis: $n0" }
 
     if ($Count)
     {
@@ -1105,13 +1190,13 @@ function Search-RelaxedCsv
         if ($cParts.Count -eq 0) { $cParts += "alle Zeilen" }
         [void]$sb.AppendLine(("{0} Treffer in {1} {2} ({3}; {4} durchsucht)" -f $totalCount, $hitFiles.Count, $fileWord, ($cParts -join ', '), $sourceShort))
         if ($hitFiles.Count -gt 1) { foreach ($f in $hitFiles) { [void]$sb.AppendLine(("{0}`t{1}" -f $f.Count, (Split-Path -Leaf $f.File))) } }
-        foreach ($h in $hints) { [void]$sb.AppendLine("Hinweis: $h") }
+        foreach ($h in $hints) { [void]$sb.AppendLine($h) }
     }
     else
     {
         if (-not $Quiet) { [void]$sb.AppendLine(("# Search-RelaxedCsv ""{0}"" | {1} Zeilen in {2} {3} | {4} ({5})" -f ($what -join '", "'), $list.Count, $hitFiles.Count, $fileWord, $sourceShort, $mode)) }
         if ($list.Count -eq 0) { [void]$sb.AppendLine("(keine Treffer)") }
-        foreach ($h in $hints) { [void]$sb.AppendLine("Hinweis: $h") }
+        foreach ($h in $hints) { [void]$sb.AppendLine($h) }
         foreach ($f in $hitFiles)
         {
             $mine = @($list | Where-Object { $_.File -eq $f.File })
@@ -1127,6 +1212,7 @@ function Search-RelaxedCsv
                 $vals = foreach ($n in $f.OutNames)
                 {
                     $v = ("" + $h.Row.$n).Replace("`t", " ").Replace("`r", "").Replace("`n", "\n")
+                    if ($useCompact) { $v = Compress-CsvCell $v }
                     if ($MaxCellChars -gt 0 -and $v.Length -gt $MaxCellChars) { $v = $v.Substring(0, [Math]::Max(1, $MaxCellChars - 1)) + [char]0x2026 }
                     $v
                 }
