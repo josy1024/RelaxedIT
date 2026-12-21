@@ -258,6 +258,92 @@ Describe "SYSTEM task command (bootstrap with self heal)" {
 }
 
 
+Describe "self first update (update RelaxedIT.Update first, then the new version updates the rest)" {
+    BeforeEach {
+        $global:RelaxedITUpdateCalls = New-Object System.Collections.ArrayList
+        Mock -ModuleName RelaxedIT.Update Update-RelaxedITModuleAndRemoveOld { $null = $global:RelaxedITUpdateCalls.Add(($ModuleNames -join ",")); $true }
+        $env:RELAXEDIT_UPDATE_HANDOVER = $null
+    }
+    AfterAll {
+        $env:RELAXEDIT_UPDATE_HANDOVER = $null
+    }
+
+    It "module list starts with core + RelaxedIT.Update and contains RelaxedIT.Search" {
+        $list = & (Get-Module RelaxedIT.Update) { $script:RelaxedITModules }
+        $list[0] | Should -Be "RelaxedIT"
+        $list[1] | Should -Be "RelaxedIT.Update"
+        $list | Should -Contain "RelaxedIT.Search"
+        $list | Should -Contain "RelaxedIT.3rdParty"
+    }
+
+    It "newer RelaxedIT.Update installed -> the rest is handed over, not updated with the old code" {
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITInstalledModuleVersion { [pscustomobject]@{ Name = "RelaxedIT.Update"; Version = [version]"99.0.0"; Path = "C:\x\99.0.0" } }
+        Mock -ModuleName RelaxedIT.Update Invoke-RelaxedITUpdateHandover { $true }
+        Invoke-RelaxedITSelfFirstUpdate | Should -BeTrue
+        @($global:RelaxedITUpdateCalls) | Should -Be @("RelaxedIT,RelaxedIT.Update")
+        Should -Invoke -ModuleName RelaxedIT.Update Invoke-RelaxedITUpdateHandover -Times 1 -Exactly
+    }
+
+    It "handover fails -> the rest is updated with the running version (fail-safe)" {
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITInstalledModuleVersion { [pscustomobject]@{ Name = "RelaxedIT.Update"; Version = [version]"99.0.0"; Path = "C:\x\99.0.0" } }
+        Mock -ModuleName RelaxedIT.Update Invoke-RelaxedITUpdateHandover { $false }
+        Invoke-RelaxedITSelfFirstUpdate | Should -BeTrue
+        $global:RelaxedITUpdateCalls.Count | Should -Be 2
+        $global:RelaxedITUpdateCalls[1] | Should -Match "RelaxedIT.Search"
+        $global:RelaxedITUpdateCalls[1] | Should -Not -Match "RelaxedIT.Update"
+    }
+
+    It "no newer version, or already inside a handover -> no second handover" {
+        Mock -ModuleName RelaxedIT.Update Invoke-RelaxedITUpdateHandover { $true }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITInstalledModuleVersion { [pscustomobject]@{ Name = "RelaxedIT.Update"; Version = [version]"0.0.1"; Path = "C:\x\0.0.1" } }
+        $null = Invoke-RelaxedITSelfFirstUpdate
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITInstalledModuleVersion { [pscustomobject]@{ Name = "RelaxedIT.Update"; Version = [version]"99.0.0"; Path = "C:\x\99.0.0" } }
+        $env:RELAXEDIT_UPDATE_HANDOVER = "1"
+        $null = Invoke-RelaxedITSelfFirstUpdate
+        Should -Invoke -ModuleName RelaxedIT.Update Invoke-RelaxedITUpdateHandover -Times 0 -Exactly
+        $global:RelaxedITUpdateCalls.Count | Should -Be 4
+    }
+
+    It "a failed core/self update is reported even when the rest is fine" {
+        Mock -ModuleName RelaxedIT.Update Update-RelaxedITModuleAndRemoveOld { ($ModuleNames -notcontains "RelaxedIT.Update") }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITInstalledModuleVersion { $null }
+        Invoke-RelaxedITSelfFirstUpdate | Should -BeFalse
+    }
+}
+
+Describe "without pwsh 7 (Windows PowerShell 5.1 fallback)" {
+    It "Test-RelaxedITManifestDesktop: pwsh-only manifests are not testable in 5.1" {
+        $repo = Split-Path -Parent $PSScriptRoot
+        Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.AzLog/RelaxedIT.AzLog.psd1") | Should -BeFalse
+        Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.EnergySaver/RelaxedIT.EnergySaver.psd1") | Should -BeFalse
+        Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.3rdParty/RelaxedIT.3rdParty.psd1") | Should -BeTrue
+        Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.Update/RelaxedIT.Update.psd1") | Should -BeTrue
+        Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.Search/RelaxedIT.Search.psd1") | Should -BeTrue
+        Test-RelaxedITManifestDesktop -Path (Join-Path $script:tmp "missing.psd1") | Should -BeFalse
+    }
+
+    It "import test returns null (not false) when it cannot test: never marks a good version as bad" {
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITPwshPath { $null }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITWindowsPowerShellPath { $null }
+        Test-RelaxedITModuleImport -Name "RelaxedIT.AzLog" -Version "0.1.10" | Should -BeNullOrEmpty
+    }
+
+    It "Install-RelaxedITPwsh does nothing when pwsh is there" {
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITPwshPath { "C:\Program Files\PowerShell\7\pwsh.exe" }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITChocoPath { throw "must not be called" }
+        Install-RelaxedITPwsh | Should -Be "C:\Program Files\PowerShell\7\pwsh.exe"
+    }
+
+    It "bootstrap v5+ falls back to Windows PowerShell 5.1 instead of stopping without pwsh" {
+        $repo = Split-Path -Parent $PSScriptRoot
+        $b = Get-Content -Path (Join-Path $repo "src/RelaxedIT.Update/bootstrap.ps1") -Raw
+        Get-RelaxedITBootstrapVersion -Path (Join-Path $repo "src/RelaxedIT.Update/bootstrap.ps1") | Should -BeGreaterOrEqual 5
+        $b | Should -Match "Invoke-RelaxedITFallback"
+        $b | Should -Match "PowerShell\\Modules"
+        Get-Command Invoke-RelaxedITFallback -Module RelaxedIT.Update | Should -Not -BeNullOrEmpty
+    }
+}
+
 Describe "task steps as data (Get-RelaxedITTaskStep)" {
     It "self update comes first and self heal + patching cannot be switched off" {
         $steps = @(Get-RelaxedITTaskStep)

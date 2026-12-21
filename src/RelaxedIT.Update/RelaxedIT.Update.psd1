@@ -71,6 +71,12 @@ RequiredModules = @('RelaxedIT')
 
 # Functions to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no functions to export.
 FunctionsToExport = 'Add-RelaxedITBadModuleVersion', 
+               'Get-RelaxedITWindowsPowerShellPath', 
+               'Install-RelaxedITPwsh', 
+               'Invoke-RelaxedITFallback', 
+               'Invoke-RelaxedITSelfFirstUpdate', 
+               'Invoke-RelaxedITUpdateHandover', 
+               'Test-RelaxedITManifestDesktop', 
                'Add-RelaxedITRunStep', 
                'Compare-LastRun', 
                'ConvertTo-RelaxedITTaskDate', 

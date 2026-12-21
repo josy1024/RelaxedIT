@@ -4,8 +4,10 @@
 # constants
 # ---------------------------------------------------------------------------------------------
 $script:RelaxedITRoot = if ($env:ProgramData) { Join-Path $env:ProgramData "RelaxedIT" } else { Join-Path ([System.IO.Path]::GetTempPath()) "RelaxedIT" }
-# order matters: core module first, RelaxedIT.Update last (it is the one running right now)
-$script:RelaxedITModules = @("RelaxedIT", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Search", "RelaxedIT.Update")
+# order matters: core + RelaxedIT.Update first ("self first"), then the rest. When a newer RelaxedIT.Update was installed,
+# RelaxedIT.Update.All hands the rest over to that new version (its module list, its fixes), see Invoke-RelaxedITUpdateHandover
+$script:RelaxedITSelfModules = @("RelaxedIT", "RelaxedIT.Update")
+$script:RelaxedITModules = @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Search")
 $script:RelaxedITTaskName = "RelaxedIT Update Task"
 $script:RelaxedITTaskPath = "\RelaxedIT\"
 # bump when the task definition changes: self heal re-registers a task with an older tag
@@ -58,6 +60,127 @@ function Get-RelaxedITChocoPath
     {
         return $cmd.Source
     }
+    return $null
+}
+
+function Get-RelaxedITWindowsPowerShellPath
+{
+    <#
+    .SYNOPSIS
+        Full path to Windows PowerShell 5.1 (always there on Windows 10/11), $null elsewhere (Linux CI).
+        Fallback shell when pwsh 7 is missing: self update and import tests still work, so a client never gets stuck.
+    #>
+    if ($env:SystemRoot)
+    {
+        $p = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        if (Test-Path -Path $p) { return $p }
+    }
+    return $null
+}
+
+function Test-RelaxedITManifestDesktop
+{
+    <#
+    .SYNOPSIS
+        $true when a module manifest allows Windows PowerShell 5.1 (PowerShellVersion below 6, CompatiblePSEditions
+        empty or with Desktop). AzLog and EnergySaver need pwsh 7, their import cannot be tested in 5.1.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    try
+    {
+        $data = Import-PowerShellDataFile -Path $Path -ErrorAction Stop
+    }
+    catch
+    {
+        return $false
+    }
+    if ($data.PowerShellVersion)
+    {
+        $v = $null
+        if ([version]::TryParse([string]$data.PowerShellVersion, [ref]$v) -and $v.Major -ge 6) { return $false }
+    }
+    $editions = @($data.CompatiblePSEditions | Where-Object { $_ })
+    if ($editions.Count -gt 0 -and ($editions -notcontains "Desktop")) { return $false }
+    return $true
+}
+
+function Install-RelaxedITPwsh
+{
+    <#
+    .SYNOPSIS
+        Installs pwsh 7: choco, then winget, then the MSI straight from the PowerShell GitHub release.
+        Every try logs its exit code (before: choco output went to Out-Null, a failed install was invisible).
+        Returns the pwsh path or $null.
+    .EXAMPLE
+        Install-RelaxedITPwsh -Method msi
+    #>
+    param (
+        [ValidateSet("choco", "winget", "msi")]
+        [string[]]$Method = @("choco", "winget", "msi")
+    )
+    $pwsh = Get-RelaxedITPwshPath
+    if ($pwsh) { return $pwsh }
+
+    if ($Method -contains "choco")
+    {
+        $choco = Get-RelaxedITChocoPath
+        if ($choco)
+        {
+            Write-RelaxedIT -logtext "[INF] installing pwsh 7 via choco"
+            $out = @(& $choco install pwsh -y --no-progress 2>&1)
+            $rc = $LASTEXITCODE
+            $pwsh = Get-RelaxedITPwshPath
+            if ($pwsh) { Write-RelaxedIT -logtext "[OK] pwsh 7 installed via choco (rc $rc): ""$pwsh"""; return $pwsh }
+            Write-RelaxedIT -logtext "[WRN] choco install pwsh failed (rc $rc), last lines (full log: C:\ProgramData\chocolatey\logs\chocolatey.log):" -ForegroundColor Yellow
+            foreach ($line in @($out | Select-Object -Last 8)) { Write-RelaxedIT -logtext ("      " + $line) -ForegroundColor Yellow }
+        }
+        else
+        {
+            Write-RelaxedIT -logtext "[WRN] choco missing, skipping choco for pwsh 7" -ForegroundColor Yellow
+        }
+    }
+
+    if ($Method -contains "winget")
+    {
+        $winget = Get-Command winget.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($winget)
+        {
+            Write-RelaxedIT -logtext "[INF] installing pwsh 7 via winget"
+            $out = @(& $winget.Source install --id Microsoft.PowerShell --exact --silent --scope machine --accept-source-agreements --accept-package-agreements 2>&1)
+            $rc = $LASTEXITCODE
+            $pwsh = Get-RelaxedITPwshPath
+            if ($pwsh) { Write-RelaxedIT -logtext "[OK] pwsh 7 installed via winget (rc $rc): ""$pwsh"""; return $pwsh }
+            Write-RelaxedIT -logtext "[WRN] winget install Microsoft.PowerShell failed (rc $rc): $((@($out | Select-Object -Last 3)) -join ' | ')" -ForegroundColor Yellow
+        }
+    }
+
+    if ($Method -contains "msi")
+    {
+        try
+        {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+            $arch = switch ("$env:PROCESSOR_ARCHITECTURE") { "ARM64" { "arm64" } "x86" { if ($env:PROCESSOR_ARCHITEW6432) { "x64" } else { "x86" } } default { "x64" } }
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/PowerShell/PowerShell/releases/latest" -UseBasicParsing -ErrorAction Stop
+            $asset = @($release.assets | Where-Object { $_.name -match "^PowerShell-[\d\.]+-win-$arch\.msi$" }) | Select-Object -First 1
+            if (-not $asset) { throw "no win-$arch MSI in release $($release.tag_name)" }
+            $msi = Join-Path ([System.IO.Path]::GetTempPath()) $asset.name
+            Write-RelaxedIT -logtext "[INF] installing pwsh 7 via MSI $($asset.name) from GitHub"
+            (New-Object System.Net.WebClient).DownloadFile($asset.browser_download_url, $msi)
+            $msiLog = Join-Path ([System.IO.Path]::GetTempPath()) "RelaxedIT-pwsh-msi.log"
+            $p = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$msi`" /qn /norestart ADD_PATH=1 /l*v `"$msiLog`"" -Wait -PassThru -ErrorAction Stop
+            Remove-Item -Path $msi -Force -ErrorAction SilentlyContinue
+            $pwsh = Get-RelaxedITPwshPath
+            if ($pwsh) { Write-RelaxedIT -logtext "[OK] pwsh 7 installed via MSI (rc $($p.ExitCode)): ""$pwsh"""; return $pwsh }
+            Write-RelaxedIT -logtext "[WRN] pwsh MSI install failed (rc $($p.ExitCode)), log: ""$msiLog""" -ForegroundColor Yellow
+        }
+        catch
+        {
+            Write-RelaxedIT -logtext "[WRN] pwsh MSI install failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    Write-RelaxedIT -logtext "[ERR] pwsh 7 could not be installed ($($Method -join ', ')). Self update keeps working in Windows PowerShell 5.1, patching needs pwsh." -ForegroundColor Red
     return $null
 }
 
@@ -197,10 +320,17 @@ function Invoke-RelaxedITChildProcess
         [Parameter(Mandatory = $true)]
         [string]$Command,
         [int]$TimeoutMinutes = 60,
-        [string]$Name = "child"
+        [string]$Name = "child",
+        # no pwsh 7 -> run in Windows PowerShell 5.1 instead of failing (self update, import tests)
+        [switch]$AllowWindowsPowerShell
     )
 
     $pwsh = Get-RelaxedITPwshPath
+    if (-not $pwsh -and $AllowWindowsPowerShell)
+    {
+        $pwsh = Get-RelaxedITWindowsPowerShellPath
+        if ($pwsh) { Write-RelaxedIT -logtext "[INF] $Name runs in Windows PowerShell 5.1 (pwsh 7 missing)" }
+    }
     if (-not $pwsh)
     {
         throw "pwsh 7 not found"
@@ -264,12 +394,30 @@ function Test-RelaxedITModuleImport
 {
     <#
     .SYNOPSIS
-        Imports one module version in a separate pwsh process. $true when it loads without error.
+        Imports one module version in a separate process. $true when it loads, $false when it does not,
+        $null when it cannot be tested here (pwsh 7 missing and the module needs pwsh 7).
+    .DESCRIPTION
+        pwsh 7 when present. Without pwsh: Windows PowerShell 5.1 for modules that allow 5.1, so a client without pwsh
+        can still update itself. $null must never mark a version as bad (that would block a good release for good).
     #>
     param (
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)][string]$Version
     )
+    if (-not (Get-RelaxedITPwshPath))
+    {
+        $installed = Get-RelaxedITInstalledModuleVersion -Name $Name | Where-Object { $_.Version.ToString() -eq $Version } | Select-Object -First 1
+        $psd1 = if ($installed) { Join-Path $installed.Path "$Name.psd1" } else { $null }
+        if (-not $psd1 -or -not (Test-Path -Path $psd1) -or -not (Get-RelaxedITWindowsPowerShellPath)) { return $null }
+        if (-not (Test-RelaxedITManifestDesktop -Path $psd1)) { return $null }
+        # 5.1 does not search Program Files\PowerShell\Modules: import by path, core module first (RequiredModules)
+        $core = if ($Name -ne "RelaxedIT") { Get-RelaxedITModuleManifest -Name "RelaxedIT" } else { $null }
+        $cmd = ""
+        if ($core) { $cmd += "Import-Module -Name '$core' -Force -ErrorAction Stop; " }
+        $cmd += "Import-Module -Name '$psd1' -Force -ErrorAction Stop"
+        $code = Invoke-RelaxedITChildProcess -Name "import-test $Name $Version (5.1)" -TimeoutMinutes 10 -AllowWindowsPowerShell -Command $cmd
+        return ($code -eq 0)
+    }
     $code = Invoke-RelaxedITChildProcess -Name "import-test $Name $Version" -TimeoutMinutes 10 `
         -Command "Import-Module -Name '$Name' -RequiredVersion '$Version' -Force -ErrorAction Stop"
     return ($code -eq 0)
@@ -350,11 +498,19 @@ function Import-RelaxedITModuleNewest
     param (
         [Parameter(Mandatory = $true)][string]$Name
     )
-    if (Get-Module -Name $Name) { return }
     $psd1 = Get-RelaxedITModuleManifest -Name $Name
+    $loaded = @(Get-Module -Name $Name) | Sort-Object -Property Version -Descending | Select-Object -First 1
+    if ($loaded)
+    {
+        # an older version already loaded (e.g. 0.0.83 before the self update) must not hide the new one
+        $newest = Get-RelaxedITInstalledModuleVersion -Name $Name | Select-Object -First 1
+        if (-not $newest -or $loaded.Version -ge $newest.Version) { return }
+        Write-RelaxedIT -logtext "[INF] ""$Name"" $($loaded.Version) loaded, newer $($newest.Version) installed -> re-import"
+        Remove-Module -Name $Name -Force -ErrorAction SilentlyContinue
+    }
     if ($psd1)
     {
-        Import-Module -Name $psd1 -Global -ErrorAction Stop
+        Import-Module -Name $psd1 -Global -Force -ErrorAction Stop
     }
     else
     {
@@ -603,7 +759,12 @@ Function Update-RelaxedITModuleAndRemoveOld
                 Write-RelaxedIT -logtext "[Updating] ""$ModuleName"" $from -> $($target.Version) (ring $Ring)"
                 Install-Module -Name $ModuleName -RequiredVersion $target.Version.ToString() -Scope $Scope -Force -AllowClobber -ErrorAction Stop
 
-                if (-not (Test-RelaxedITModuleImport -Name $ModuleName -Version $target.Version.ToString()))
+                $imports = Test-RelaxedITModuleImport -Name $ModuleName -Version $target.Version.ToString()
+                if ($null -eq $imports)
+                {
+                    Write-RelaxedIT -logtext "[WRN] ""$ModuleName"" $($target.Version) installed, import not testable without pwsh 7 (tested by the next run with pwsh)" -ForegroundColor Yellow
+                }
+                elseif (-not $imports)
                 {
                     Write-RelaxedIT -logtext "[ERR] ""$ModuleName"" $($target.Version) does not import -> rollback to $from, version marked bad (badversions.json)" -ForegroundColor Red
                     Uninstall-Module -Name $ModuleName -RequiredVersion $target.Version.ToString() -Force -ErrorAction SilentlyContinue
@@ -622,6 +783,71 @@ Function Update-RelaxedITModuleAndRemoveOld
         }
     }
     return $allOk
+}
+
+function Invoke-RelaxedITUpdateHandover
+{
+    <#
+    .SYNOPSIS
+        Runs RelaxedIT.Update.All of a newer, just installed RelaxedIT.Update in a fresh process (pwsh 7, else 5.1).
+        Returns $true / $false (result of the new version), $null when the handover could not start.
+    .DESCRIPTION
+        RELAXEDIT_UPDATE_HANDOVER=1 tells the new version not to hand over again. An env var and not a parameter,
+        so it also works with versions that do not know a new parameter.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$UpdateManifest,
+        [string]$Scope = "AllUsers"
+    )
+    $core = Get-RelaxedITModuleManifest -Name "RelaxedIT"
+    $cmd = "`$env:RELAXEDIT_UPDATE_HANDOVER = '1'; "
+    if ($core) { $cmd += "Import-Module -Name '$core' -Force -ErrorAction Stop; " }
+    $cmd += "Import-Module -Name '$UpdateManifest' -Force -ErrorAction Stop; " +
+            "if (-not (RelaxedIT.Update.All -Scope '$Scope')) { throw 'RelaxedIT.Update.All of the new version reported errors' }"
+    try
+    {
+        $rc = Invoke-RelaxedITChildProcess -Name "self update handover" -TimeoutMinutes 60 -AllowWindowsPowerShell -Command $cmd
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[WRN] self update handover could not start: $($_.Exception.Message)" -ForegroundColor Yellow
+        return $null
+    }
+    return ($rc -eq 0)
+}
+
+function Invoke-RelaxedITSelfFirstUpdate
+{
+    <#
+    .SYNOPSIS
+        Self update in two phases: 1. RelaxedIT core + RelaxedIT.Update, 2. all other modules.
+    .DESCRIPTION
+        When phase 1 installed a newer RelaxedIT.Update, phase 2 runs in that new version (its module list, its fixes),
+        so one run is enough to bring a client fully up to date, e.g. 0.1.10 -> new version + RelaxedIT.Search.
+        Handover fails -> phase 2 runs here with the current version (fail-safe, never worse than before).
+    .OUTPUTS
+        $true when every module is fine.
+    #>
+    param (
+        [string]$Scope = "AllUsers",
+        [string[]]$ModuleNames = $script:RelaxedITModules
+    )
+    $selfOk = Update-RelaxedITModuleAndRemoveOld -Scope $Scope -ModuleNames @($ModuleNames | Where-Object { $script:RelaxedITSelfModules -contains $_ })
+    $rest = @($ModuleNames | Where-Object { $script:RelaxedITSelfModules -notcontains $_ })
+
+    $running = $MyInvocation.MyCommand.Module.Version
+    $newest = Get-RelaxedITInstalledModuleVersion -Name "RelaxedIT.Update" | Select-Object -First 1
+    if ($env:RELAXEDIT_UPDATE_HANDOVER -ne "1" -and $running -and $newest -and $newest.Version -gt $running)
+    {
+        $manifest = Join-Path $newest.Path "RelaxedIT.Update.psd1"
+        Write-RelaxedIT -logtext "[INF] RelaxedIT.Update $running -> $($newest.Version) installed, the new version updates the other modules"
+        $handover = Invoke-RelaxedITUpdateHandover -UpdateManifest $manifest -Scope $Scope
+        if ($handover -eq $true) { return [bool]$selfOk }
+        Write-RelaxedIT -logtext "[WRN] handover to RelaxedIT.Update $($newest.Version) failed -> updating the other modules with $running" -ForegroundColor Yellow
+    }
+    $restOk = $true
+    if ($rest.Count -gt 0) { $restOk = Update-RelaxedITModuleAndRemoveOld -Scope $Scope -ModuleNames $rest }
+    return ([bool]$selfOk -and [bool]$restOk)
 }
 
 function RelaxedIT.Update.All
@@ -648,7 +874,7 @@ function RelaxedIT.Update.All
     }
 
     $ok = $false
-    try { $ok = Update-RelaxedITModuleAndRemoveOld -Scope $Scope }
+    try { $ok = Invoke-RelaxedITSelfFirstUpdate -Scope $Scope }
     finally { Set-RelaxedITSelfUpdateResult -Ok ([bool]$ok) }
     if ($ok)
     {
@@ -770,6 +996,14 @@ function Set-RelaxedITSecretAcl
     if ($LASTEXITCODE -ne 0)
     {
         Write-RelaxedIT -logtext "[WRN] icacls ""$Path"" rc $LASTEXITCODE : $out" -ForegroundColor Yellow
+        return $false
+    }
+    # /inheritance:r only drops inherited entries. An explicit Users entry (e.g. from an old 0.0.x copy of the file)
+    # stayed, the smoke test showed "azlog.json secrets not readable by Users" as ERR. Remove it explicitly.
+    $out = & icacls.exe $Path /remove:g "*S-1-5-32-545" "*S-1-5-11" "*S-1-1-0" /C /Q 2>&1
+    if ($LASTEXITCODE -ne 0)
+    {
+        Write-RelaxedIT -logtext "[WRN] icacls /remove ""$Path"" rc $LASTEXITCODE : $out" -ForegroundColor Yellow
         return $false
     }
     return $true
@@ -948,6 +1182,38 @@ function Repair-RelaxedITInstallation
     }
 }
 
+function Invoke-RelaxedITFallback
+{
+    <#
+    .SYNOPSIS
+        Called by bootstrap.ps1 (v5+) in Windows PowerShell 5.1 when pwsh 7 is missing and could not be installed.
+        Keeps the client reachable: self update (new releases can bring new fixes), self heal, pwsh install incl. MSI.
+    .DESCRIPTION
+        Lives in the module and not in bootstrap.ps1, so it can be improved with a normal release.
+        No patching here, that needs pwsh. Returns 0 when pwsh is there afterwards, 3 when not.
+    #>
+    Start-RelaxedLog -action "Update.Fallback" -Daily
+    Write-RelaxedIT -logtext "[START] fallback in Windows PowerShell $($PSVersionTable.PSVersion) (pwsh 7 missing)"
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+    $cfg = Get-RelaxedITClientConfig
+    $null = Invoke-RelaxedITStep "self update (5.1)" { $null = RelaxedIT.Update.All -MaxHours ([int]$cfg.moduleUpdateHours) }
+    $null = Invoke-RelaxedITStep "self heal (5.1)" { $null = Repair-RelaxedITInstallation }
+    # bootstrap already tried choco + winget this run, here the MSI straight from GitHub (~100 MB: at most once a day)
+    $msiStamp = Join-Path $script:RelaxedITRoot "PwshMsi.json"
+    if (Compare-LastRun -LastrunTime $msiStamp -maxHours 24)
+    {
+        Update-LastRunTime -LastrunTime $msiStamp
+        $null = Invoke-RelaxedITStep "pwsh 7 (MSI)" { $null = Install-RelaxedITPwsh -Method msi }
+    }
+    if (Get-RelaxedITPwshPath)
+    {
+        Write-RelaxedIT -logtext "[END] fallback: pwsh 7 is there now"
+        return 0
+    }
+    Write-RelaxedIT -logtext "[END] fallback: still no pwsh 7, patching skipped" -ForegroundColor Yellow
+    return 3
+}
+
 # ---------------------------------------------------------------------------------------------
 # resources (choco, pwsh, Az modules)
 # ---------------------------------------------------------------------------------------------
@@ -990,16 +1256,7 @@ function RelaxedIT.Resources.Install
 
     if (-not (Get-RelaxedITPwshPath))
     {
-        $choco = Get-RelaxedITChocoPath
-        if ($choco)
-        {
-            Write-RelaxedIT -LogText "[INF] installing pwsh 7 via choco"
-            & $choco install pwsh -y --no-progress | Out-Null
-        }
-        else
-        {
-            Write-RelaxedIT -LogText "[ERR] choco missing, cannot install pwsh 7" -ForegroundColor Red
-        }
+        $null = Install-RelaxedITPwsh
     }
 }
 # https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-how-to-use-powershell
@@ -1031,7 +1288,12 @@ function RelaxedIT.Resources.OneclickInstall
     }
     else
     {
-        Write-RelaxedIT -logtext "[ERR] pwsh 7 missing - modules and AzLog skipped" -ForegroundColor Red
+        # fail-safe: without pwsh the modules are still updated (here, in Windows PowerShell 5.1). Before, they stayed
+        # on the old version (e.g. 3rdParty 0.0.83 without Repair-RelaxedIT3rdParty) and the next steps broke.
+        Write-RelaxedIT -logtext "[WRN] pwsh 7 missing -> RelaxedIT modules are updated in Windows PowerShell 5.1, AzLog packages follow once pwsh is there" -ForegroundColor Yellow
+        $null = Invoke-RelaxedITStep "RelaxedIT modules (Windows PowerShell 5.1)" {
+            if (-not (RelaxedIT.Update.All -Scope $Scope)) { throw "RelaxedIT.Update.All reported errors (see log)" }
+        }
     }
 
     $null = Invoke-RelaxedITStep "Bootstrap" { $null = Install-RelaxedITBootstrap -Force }
@@ -1039,6 +1301,11 @@ function RelaxedIT.Resources.OneclickInstall
     $null = Invoke-RelaxedITStep "3rd party: request folder + notify task" {
         # by path: this runs in Windows PowerShell 5.1 (install.ps1), which does not see pwsh's module folder
         Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty
+        if (-not (Get-Command Repair-RelaxedIT3rdParty -ErrorAction SilentlyContinue))
+        {
+            $v = (Get-Module -Name RelaxedIT.3rdParty | Select-Object -First 1).Version
+            throw "RelaxedIT.3rdParty $v is too old (no Repair-RelaxedIT3rdParty), the module update above did not get through"
+        }
         Repair-RelaxedIT3rdParty
     }
 
@@ -1097,8 +1364,16 @@ function Test-RelaxedITInstallation
             }
             continue
         }
-        $imports = if ($pwsh) { Test-RelaxedITModuleImport -Name $m -Version $latest.Version.ToString() } else { $false }
-        Add-Check "module $m" $imports "v$($latest.Version) ($($latest.Path))"
+        $imports = Test-RelaxedITModuleImport -Name $m -Version $latest.Version.ToString()
+        if ($null -eq $imports)
+        {
+            # pwsh missing and the module needs pwsh: the "pwsh 7" check above is the real error, not this module
+            Add-Check "module $m" $false "v$($latest.Version), import not testable without pwsh 7 ($($latest.Path))" "WRN"
+        }
+        else
+        {
+            Add-Check "module $m" $imports "v$($latest.Version) ($($latest.Path))"
+        }
     }
 
     $bootstrap = Join-Path $script:RelaxedITRoot "bootstrap.ps1"

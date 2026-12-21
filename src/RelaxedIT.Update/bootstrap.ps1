@@ -1,4 +1,4 @@
-# BootstrapVersion: 4
+# BootstrapVersion: 5
 <#
 .SYNOPSIS
     RelaxedIT bootstrap - the scheduled task runs THIS file, never a module directly.
@@ -9,6 +9,8 @@
     a missing pwsh or a damaged module folder can heal itself without anybody visiting the PC.
 
       1. pwsh 7 missing          -> install via choco, fallback winget
+         still missing           -> fallback in Windows PowerShell 5.1: Invoke-RelaxedITFallback of the module
+                                    (self update, self heal, pwsh MSI). The client stays reachable for new releases.
       2. newest RelaxedIT.Update -> test import in a separate pwsh process
          broken                  -> fall back to the next older installed version (N-1), also for the RelaxedIT core module
       3. no version works        -> reinstall RelaxedIT + RelaxedIT.Update from the PowerShell Gallery
@@ -127,7 +129,8 @@ function Find-WorkingVersion
 {
     # newest working pair of RelaxedIT.Update + RelaxedIT (core). A broken core release falls back to core N-1/N-2,
     # a broken RelaxedIT.Update release to the older RelaxedIT.Update.
-    param ([string]$Pwsh)
+    # $Prefix: code run before the imports (5.1 fallback: add pwsh's module folder to PSModulePath)
+    param ([string]$Pwsh, [string]$Prefix = "")
     $coreVersions = @(Get-ModuleVersions -Name "RelaxedIT" | Select-Object -First 3)
     if ($coreVersions.Count -eq 0) { $coreVersions = @("") }
     foreach ($v in (Get-ModuleVersions -Name "RelaxedIT.Update"))
@@ -135,7 +138,7 @@ function Find-WorkingVersion
         foreach ($c in $coreVersions)
         {
             $importCore = if ($c) { "Import-Module RelaxedIT -RequiredVersion '$c' -Force -ErrorAction Stop; " } else { "Import-Module RelaxedIT -ErrorAction Stop; " }
-            $test = "try { $importCore Import-Module RelaxedIT.Update -RequiredVersion '$v' -Force -ErrorAction Stop; " +
+            $test = "try { $Prefix$importCore Import-Module RelaxedIT.Update -RequiredVersion '$v' -Force -ErrorAction Stop; " +
                     "if (-not (Get-Command RelaxedIT.Update.Task -ErrorAction Stop)) { exit 1 }; if (-not (Get-Command Write-RelaxedIT -ErrorAction Stop)) { exit 1 }; exit 0 } catch { exit 1 }"
             $rc = Invoke-Pwsh -Pwsh $Pwsh -Command $test -TimeoutSeconds $ImportTimeoutSeconds
             if ($rc -eq 0)
@@ -222,6 +225,32 @@ $pwsh = Get-PwshPath
 if (-not $pwsh)
 {
     $pwsh = Repair-Pwsh
+}
+if (-not $pwsh)
+{
+    # fail-safe: no pwsh -> do what works in Windows PowerShell 5.1 (self update, self heal, pwsh via MSI), so a new
+    # release can still reach this client. Before (v4) it just stopped here, every hour, for good.
+    $winps = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    # 5.1 does not search pwsh's module folder, where newer versions may live
+    $prefix = "`$env:PSModulePath = (Join-Path `$env:ProgramFiles 'PowerShell\Modules') + ';' + `$env:PSModulePath; "
+    $fb = Find-WorkingVersion -Pwsh $winps -Prefix $prefix
+    if (-not $fb -and (Repair-Modules)) { $fb = Find-WorkingVersion -Pwsh $winps -Prefix $prefix }
+    if ($fb)
+    {
+        Write-BootstrapLog "[FALLBACK] pwsh 7 missing -> RelaxedIT.Update $($fb.Update) in Windows PowerShell 5.1"
+        $importCore = if ($fb.Core) { "Import-Module RelaxedIT -RequiredVersion '$($fb.Core)' -Force -ErrorAction Stop; " } else { "" }
+        # older module versions do not have Invoke-RelaxedITFallback: plain self update, then they get it
+        $run = $prefix + $importCore + "Import-Module RelaxedIT.Update -RequiredVersion '$($fb.Update)' -Force -ErrorAction Stop; " +
+               "if (Get-Command Invoke-RelaxedITFallback -ErrorAction SilentlyContinue) { `$r = @(Invoke-RelaxedITFallback) | Where-Object { `$_ -is [int] } | Select-Object -Last 1 } " +
+               "else { `$null = RelaxedIT.Update.All -Scope AllUsers; `$r = 3 }; if (`$null -eq `$r) { `$r = 3 }"
+        $rc = Invoke-Pwsh -Pwsh $winps -Command ("try { $run; exit `$r } catch { Write-Error `$_; exit 4 }") -TimeoutSeconds 3600
+        Write-BootstrapLog "[FALLBACK] done rc $rc"
+    }
+    else
+    {
+        Write-BootstrapLog "[ERR] no RelaxedIT.Update version imports in Windows PowerShell 5.1 either"
+    }
+    $pwsh = Get-PwshPath
 }
 if (-not $pwsh)
 {
