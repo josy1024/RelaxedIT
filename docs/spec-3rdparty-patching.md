@@ -32,6 +32,22 @@ Task (stündlich + Start + Anmeldung)
          8. Treiber-Updates, eigener Schritt, 20 min Timeout
 ```
 
+Zweites Bein, eigener Task (seit 2026-12-21):
+
+```
+Watchdog-Task (täglich 12:40 + Start mit 2 h Verzögerung)
+ └─ powershell.exe 5.1 -File C:\ProgramData\RelaxedIT\watchdog.ps1   (kein Modul, kein pwsh)
+     ├─ Haupttask da + aktiv? bootstrap.ps1 da + aktuell? run.json jünger als 72 h?
+     ├─ alles ok                 -> nichts tun, nichts senden
+     └─ hängt (max. alle 20 h)  -> RelaxedIT + .Update aus der Gallery (Ring), bootstrap.ps1 aus dem Modul,
+                                    Haupttask aktivieren/starten, fehlt er -> bootstrap.ps1 einmal direkt,
+                                    Telemetrie "relaxedit-watchdog" Error mit Gründen
+```
+
+Regel dahinter: wer den Updater updatet, darf nicht von dem abhängen, was er updatet. Kein eigener Download-Pfad,
+nur die Gallery (gleiche Vertrauensbasis wie das Self-Update). Clients, auf denen nie Modul-Code läuft
+(bootstrap v4 ohne pwsh), bekommen den Watchdog nur über install.ps1.
+
 Die Schritte stehen als Liste in `Get-RelaxedITTaskStep` (Name, Phase always/notDue/due/afterPatch, Pflicht ja/nein).
 Optionale Schritte lassen sich pro Client in `relaxedit.json` abschalten (`"disabledSteps": ["driver updates"]`).
 Jeder Lauf landet in `C:\ProgramData\RelaxedIT\run.json` (fällige Läufe zusätzlich in `lastpatchrun.json`).

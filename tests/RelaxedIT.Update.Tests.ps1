@@ -141,6 +141,83 @@ Describe "bootstrap.ps1" {
     }
 }
 
+Describe "watchdog.ps1 (second leg, Windows PowerShell 5.1 only)" {
+    BeforeAll {
+        $watchdog = Join-Path (Split-Path -Parent $PSScriptRoot) "src/RelaxedIT.Update/watchdog.ps1"
+        $wdRoot = Join-Path $script:tmp "wd"
+        . $watchdog -LoadOnly -Root $wdRoot
+    }
+
+    It "parses, is pure ASCII and declares a WatchdogVersion" {
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($watchdog, [ref]$null, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+        @([System.IO.File]::ReadAllBytes($watchdog) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+        Get-RelaxedITScriptVersion -Path $watchdog -Tag "WatchdogVersion" | Should -BeGreaterThan 0
+    }
+
+    It "loads no RelaxedIT module and needs no pwsh" {
+        $text = Get-Content -Path $watchdog -Raw
+        $text | Should -Not -Match "Import-Module"
+        $text | Should -Not -Match "Write-RelaxedIT -"
+        $text | Should -Not -Match "pwsh\.exe -"
+    }
+
+    It "healthy chain -> no reasons" {
+        @(Get-WatchdogVerdict -TaskState "Ready" -BootstrapVersion 5 -ModuleBootstrapVersion 5 -RunAgeHours 2 -WatchAgeHours 500).Count | Should -Be 0
+    }
+
+    It "fresh install without run.json gets StaleHours grace" {
+        @(Get-WatchdogVerdict -TaskState "Ready" -BootstrapVersion 5 -ModuleBootstrapVersion 5 -RunAgeHours $null -WatchAgeHours 3).Count | Should -Be 0
+        Get-WatchdogVerdict -TaskState "Ready" -BootstrapVersion 5 -ModuleBootstrapVersion 5 -RunAgeHours $null -WatchAgeHours 80 | Should -Be @("noRun")
+    }
+
+    It "the old Dell case: bootstrap v4, module ships v5, module task never ran" {
+        Get-WatchdogVerdict -TaskState "Ready" -BootstrapVersion 4 -ModuleBootstrapVersion 5 -RunAgeHours 200 | Should -Be @("oldBootstrap", "staleRun")
+    }
+
+    It "missing / disabled task and broken bootstrap are reasons" {
+        Get-WatchdogVerdict -TaskState "Missing" -BootstrapVersion 0 -RunAgeHours 1 | Should -Be @("noTask", "noBootstrap")
+        Get-WatchdogVerdict -TaskState "Disabled" -BootstrapVersion 5 -BootstrapParses $false -RunAgeHours 1 | Should -Be @("taskDisabled", "badBootstrap")
+    }
+
+    It "Get-HoursSince reads ISO text and [datetime], garbage is null" {
+        $now = Get-Date
+        Get-HoursSince -Value $now.AddHours(-5).ToString("o") -Now $now | Should -Be 5
+        Get-HoursSince -Value $now.AddHours(-5) -Now $now | Should -Be 5
+        Get-HoursSince -Value "garbage" -Now $now | Should -BeNullOrEmpty
+    }
+
+    It "respects telemetry opt-out from relaxedit.json and RELAXEDIT_TELEMETRY" {
+        New-Item -ItemType Directory -Path $wdRoot -Force | Out-Null
+        '{"ring":0,"telemetry":false}' | Set-Content -Path (Join-Path $wdRoot "relaxedit.json")
+        $cfg = Get-ClientConfig
+        $cfg.ring | Should -Be 0
+        $cfg.telemetry | Should -BeFalse
+        Remove-Item -Path (Join-Path $wdRoot "relaxedit.json")
+        (Get-ClientConfig).telemetry | Should -BeFalse # RELAXEDIT_TELEMETRY=0 from BeforeAll of this file
+    }
+
+    It "Install-RelaxedITWatchdog installs and does not downgrade a newer local copy" {
+        $dst = Join-Path $script:tmp "wdinst/watchdog.ps1"
+        Install-RelaxedITWatchdog -Destination $dst | Should -BeTrue
+        Get-RelaxedITScriptVersion -Path $dst -Tag "WatchdogVersion" | Should -Be (Get-RelaxedITScriptVersion -Path $watchdog -Tag "WatchdogVersion")
+        "# WatchdogVersion: 999`n# local newer copy" | Set-Content -Path $dst
+        Install-RelaxedITWatchdog -Destination $dst | Should -BeTrue
+        Get-RelaxedITScriptVersion -Path $dst -Tag "WatchdogVersion" | Should -Be 999
+    }
+
+    It "watchdog task command restores a missing watchdog.ps1 and logs into the watchdog log" {
+        $cmd = Get-RelaxedITTaskCommand -Script "watchdog.ps1"
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseInput($cmd, [ref]$null, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+        $cmd | Should -Match "RelaxedIT\\watchdog\.ps1"
+        $cmd | Should -Match "'watchdog_'"
+        $cmd | Should -Not -Match "bootstrap"
+    }
+}
+
 Describe "install.ps1" {
     It "parses without errors and is pure ASCII" {
         $installer = Join-Path (Split-Path -Parent $PSScriptRoot) "install.ps1"
