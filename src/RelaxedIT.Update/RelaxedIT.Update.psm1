@@ -1188,6 +1188,20 @@ function Test-RelaxedITInstallation
 # ---------------------------------------------------------------------------------------------
 # the task itself (called by bootstrap.ps1 in pwsh 7)
 # ---------------------------------------------------------------------------------------------
+function ConvertTo-RelaxedITTaskDate
+{
+    <#
+    .SYNOPSIS
+        ISO time string (or datetime) -> [datetime], $null if not parseable. Never throws.
+    #>
+    param ($Value)
+    if ($null -eq $Value -or "$Value" -eq "") { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$d)) { return $d }
+    return $null
+}
+
 function Get-RelaxedIT3rdPartyLastRun
 {
     <#
@@ -1574,15 +1588,25 @@ function Get-RelaxedITTelemetryPayload
         if ($Run.patch.engines) { $patch["engines"] = [string]$Run.patch.engines }
         $payload["patch"] = $patch
     }
+    $counters = [ordered]@{}
+    # why a run ended with "Error" (the worker only takes counters >= 0, so no raw exit code):
+    # patchKilled = the whole patch child hit the task timeout, patchCrash = the child failed in any other way
+    if ($Run.patch -and $null -ne $Run.patch.exitCode -and [int]$Run.patch.exitCode -ne 0)
+    {
+        if ([int]$Run.patch.exitCode -eq -1) { $counters["patchKilled"] = 1 } else { $counters["patchCrash"] = 1 }
+    }
+    # packages whose installer hung and was killed (the run itself went on)
+    if ($Run.patch -and [int]$Run.patch.timeout -gt 0) { $counters["patchTimeouts"] = [int]$Run.patch.timeout }
     # result of the last self update that was not sent yet (see Set-RelaxedITSelfUpdateResult)
     $selfUpdate = Join-Path $Root "selfupdate.json"
     if (Test-Path -Path $selfUpdate)
     {
         $r = $null
         try { $r = Get-Content -Path $selfUpdate -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { }
-        if ($r.result -eq "ok") { $payload["counters"] = [ordered]@{ selfUpdateOk = 1 } }
-        elseif ($r.result -eq "failed") { $payload["counters"] = [ordered]@{ selfUpdateFailed = 1 } }
+        if ($r.result -eq "ok") { $counters["selfUpdateOk"] = 1 }
+        elseif ($r.result -eq "failed") { $counters["selfUpdateFailed"] = 1 }
     }
+    if ($counters.Count -gt 0) { $payload["counters"] = $counters }
     return [pscustomobject]$payload
 }
 
@@ -1813,6 +1837,10 @@ function RelaxedIT.Update.Task
 
         # what the child did (written by RelaxedIT.3rdParty.Update into state.json)
         $lastRun = Get-RelaxedIT3rdPartyLastRun
+        # child killed or crashed before it wrote state.json: lastRun is from an older run, its numbers do not belong here
+        $childRunTime = if ($lastRun -and $lastRun.time) { ConvertTo-RelaxedITTaskDate $lastRun.time } else { $null }
+        $runStart = ConvertTo-RelaxedITTaskDate $script:RelaxedITRun.start
+        if ($childRunTime -and $runStart -and $childRunTime -lt $runStart.AddMinutes(-1)) { $lastRun = $null }
         $failedApps = 0
         $patch = [ordered]@{ exitCode = [int]$patchExit }
         if ($lastRun)
@@ -1822,6 +1850,7 @@ function RelaxedIT.Update.Task
             $patch["ok"] = [int]$lastRun.ok
             $patch["busy"] = [int]$lastRun.busy
             $patch["failed"] = $failedApps
+            if ($null -ne $lastRun.timeout) { $patch["timeout"] = [int]$lastRun.timeout }
             $patch["engines"] = [string]$lastRun.engines
             $patch["time"] = [string]$lastRun.time
         }

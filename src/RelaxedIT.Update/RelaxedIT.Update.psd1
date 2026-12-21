@@ -73,6 +73,7 @@ RequiredModules = @('RelaxedIT')
 FunctionsToExport = 'Add-RelaxedITBadModuleVersion', 
                'Add-RelaxedITRunStep', 
                'Compare-LastRun', 
+               'ConvertTo-RelaxedITTaskDate', 
                'Get-RelaxedIT3rdPartyLastRun', 
                'Get-RelaxedITBadModuleVersion', 
                'Get-RelaxedITBootstrapVersion', 

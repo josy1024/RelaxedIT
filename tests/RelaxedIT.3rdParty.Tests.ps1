@@ -173,6 +173,21 @@ Describe "Update-RelaxedIT3rdPartyPending" {
         $pending[0].failCount | Should -Be 5
     }
 
+    It "defers a hanging installer after 2 timeouts for 7 days, but not when a newer version shows up" {
+        1..2 | ForEach-Object { Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "timeout" -Now $t0 }
+        $pending[0].failCount | Should -Be 2
+        $pending[0].lastResult | Should -Be "timeout"
+        Test-RelaxedIT3rdPartyDeferred -Entry $pending[0] -Now $t0.AddHours(8) -Available $item.Available | Should -BeTrue
+        Test-RelaxedIT3rdPartyDeferred -Entry $pending[0] -Now $t0.AddHours(100) -Available $item.Available | Should -BeTrue
+        Test-RelaxedIT3rdPartyDeferred -Entry $pending[0] -Now $t0.AddHours(169) -Available $item.Available | Should -BeFalse
+        Test-RelaxedIT3rdPartyDeferred -Entry $pending[0] -Now $t0.AddHours(8) -Available "99.0" | Should -BeFalse
+    }
+
+    It "one timeout alone does not defer yet" {
+        Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "timeout" -Now $t0
+        Test-RelaxedIT3rdPartyDeferred -Entry $pending[0] -Now $t0.AddHours(1) -Available $item.Available | Should -BeFalse
+    }
+
     It "removes the app once it is updated" {
         Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "busy" -Now $t0
         Update-RelaxedIT3rdPartyPending -Pending $pending -Item $item -Result "ok" -Now $t0.AddHours(8)
@@ -222,6 +237,25 @@ Describe "winget ids cut off by winget" {
         $rows.Count | Should -Be 1
         $rows[0].Id | Should -Be "VideoLAN.VLC"
         $rows.Id | Should -Not -Contain $cut
+    }
+}
+
+Describe "Invoke-RelaxedITTool (package upgrades with timeout)" {
+    BeforeAll { $script:shell = (Get-Process -Id $PID).Path }
+
+    It "returns exit code and output, arguments with spaces arrive in one piece" {
+        $r = Invoke-RelaxedITTool -FilePath $script:shell -Arguments @("-NoProfile", "-Command", "Write-Output 'a b'; exit 3") -TimeoutMinutes 1
+        $r.TimedOut | Should -BeFalse
+        $r.ExitCode | Should -Be 3
+        $r.Lines | Should -Contain "a b"
+    }
+
+    It "kills a process that hangs and says so" {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-RelaxedITTool -FilePath $script:shell -Arguments @("-NoProfile", "-Command", "Start-Sleep -Seconds 60") -TimeoutMinutes 0.05
+        $sw.Elapsed.TotalSeconds | Should -BeLessThan 45
+        $r.TimedOut | Should -BeTrue
+        $r.ExitCode | Should -Be -1
     }
 }
 

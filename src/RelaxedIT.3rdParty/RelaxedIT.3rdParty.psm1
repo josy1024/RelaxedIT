@@ -14,6 +14,13 @@ $script:NotifyTaskTag = "[notify-v2]"
 # failed upgrades: after this many failures in a row only one try per -FailRetryHours (broken package, not a busy app)
 $script:FailDeferAfter = 5
 $script:FailRetryHours = 24
+# one package upgrade (choco or winget) may take this long, then its process tree is killed and the run goes on.
+# Without it one hanging installer used up the whole task timeout every run and nothing after it got patched.
+$script:PackageTimeoutMinutes = 30
+# a package that hit the timeout this many times in a row is only tried again after -TimeoutRetryHours,
+# or right away when a newer version shows up (a hang costs 30 min each time, a normal failure only seconds)
+$script:TimeoutDeferAfter = 2
+$script:TimeoutRetryHours = 168
 
 # winget return codes, see https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md
 $script:WingetBusyCodes = @(-1978334975, -1978334973, -1978334959)      # INSTALL_PACKAGE_IN_USE, INSTALL_FILE_IN_USE, INSTALL_PACKAGE_IN_USE_BY_APPLICATION
@@ -275,17 +282,77 @@ function ConvertFrom-RelaxedITWingetTable
     return $result.ToArray()
 }
 
+function Invoke-RelaxedITTool
+{
+    <#
+    .SYNOPSIS
+        Runs an exe with arguments, collects stdout+stderr, waits at most -TimeoutMinutes.
+        On timeout the whole process tree (the installer winget/choco started too) is killed.
+        Returns ExitCode, Lines, TimedOut. Never waits forever.
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [int]$TimeoutMinutes = 30
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    # one string (ArgumentList does not exist in Windows PowerShell 5.1): quote args with spaces or quotes
+    $psi.Arguments = (@($Arguments) | ForEach-Object {
+            $v = [string]$_
+            if ($v -eq "" -or $v -match '[\s"]') { '"' + ($v -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $v }
+        }) -join " "
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $p = [System.Diagnostics.Process]::Start($psi)
+    try
+    {
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $timedOut = -not $p.WaitForExit([int]($TimeoutMinutes * 60 * 1000))
+        if ($timedOut)
+        {
+            try { $p.Kill($true) } catch { try { $p.Kill() } catch { } }
+            $null = $p.WaitForExit(30000)
+        }
+        # a grandchild that still holds the pipe must not block us: wait for the output only a short time
+        $null = [System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 10000)
+        $text = ""
+        if ($outTask.IsCompleted) { $text += $outTask.Result }
+        if ($errTask.IsCompleted) { $text += "`n" + $errTask.Result }
+        $lines = @($text -split "`r?`n" | Where-Object { $_ -ne "" })
+        $code = if ($timedOut) { -1 } else { $p.ExitCode }
+        return [pscustomobject]@{ ExitCode = $code; Lines = $lines; TimedOut = $timedOut }
+    }
+    finally
+    {
+        $p.Dispose()
+    }
+}
+
 function Invoke-RelaxedITWinget
 {
-    param ([string[]]$Arguments)
+    <#
+    .SYNOPSIS
+        Runs winget. With -TimeoutMinutes (upgrades) via Invoke-RelaxedITTool, so a hanging installer is killed.
+    #>
+    param ([string[]]$Arguments, [int]$TimeoutMinutes = 0)
     $exe = Get-RelaxedITWingetPath
     if (-not $exe) { throw "winget not available" }
+    if ($TimeoutMinutes -gt 0)
+    {
+        return (Invoke-RelaxedITTool -FilePath $exe -Arguments $Arguments -TimeoutMinutes $TimeoutMinutes)
+    }
     $prevEncoding = [Console]::OutputEncoding
     try
     {
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
         $out = & $exe @Arguments 2>&1 | ForEach-Object { "$_" }
-        return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Lines = @($out) }
+        return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Lines = @($out); TimedOut = $false }
     }
     finally
     {
@@ -487,14 +554,25 @@ function Test-RelaxedIT3rdPartyDeferred
     .SYNOPSIS
         $true when a pending entry failed -After times in a row and was tried less than -RetryHours ago:
         a broken package is then only tried once a day instead of every run.
+        A package whose installer hung (lastResult "timeout") is deferred sooner and longer
+        (-TimeoutAfter / -TimeoutRetryHours), unless -Available is a newer version than the one that hung.
     #>
     param (
         $Entry,
         [datetime]$Now = (Get-Date),
         [int]$After = $script:FailDeferAfter,
-        [int]$RetryHours = $script:FailRetryHours
+        [int]$RetryHours = $script:FailRetryHours,
+        [string]$Available,
+        [int]$TimeoutAfter = $script:TimeoutDeferAfter,
+        [int]$TimeoutRetryHours = $script:TimeoutRetryHours
     )
     if (-not $Entry -or -not $Entry.PSObject.Properties["failCount"]) { return $false }
+    if ($Entry.lastResult -eq "timeout")
+    {
+        if ($Available -and $Entry.available -and "$Available" -ne "$($Entry.available)") { return $false }
+        $After = $TimeoutAfter
+        $RetryHours = $TimeoutRetryHours
+    }
     if ([int]$Entry.failCount -lt $After) { return $false }
     $last = ConvertTo-RelaxedITDate $Entry.lastTry
     return ($last -and ($Now - $last).TotalHours -lt $RetryHours)
@@ -761,7 +839,8 @@ function RelaxedIT.3rdParty.Update
         [string]$config = (Join-Path $script:RelaxedITRoot "3rdParty.json"),
         [string]$uninstallConfig = (Join-Path $script:RelaxedITRoot "3rdPartyUninstallPrograms.json"),
         [switch]$OnlyRequested,
-        [string]$DataDir = $script:DataDir
+        [string]$DataDir = $script:DataDir,
+        [int]$PackageTimeoutMinutes = $script:PackageTimeoutMinutes
     )
 
     $now = Get-Date
@@ -854,10 +933,17 @@ function RelaxedIT.3rdParty.Update
         {
             $result = "pinned"
         }
-        elseif (-not ($OnlyRequested -and $requested -contains $item.Id) -and (Test-RelaxedIT3rdPartyDeferred -Entry $known -Now $now))
+        elseif (-not ($OnlyRequested -and $requested -contains $item.Id) -and (Test-RelaxedIT3rdPartyDeferred -Entry $known -Now $now -Available $item.Available))
         {
             $result = "deferred"
-            Write-RelaxedIT "[DEFER] ""$($item.Id)"" failed $($known.failCount)x in a row - next try $($script:FailRetryHours) h after the last one"
+            if ($known.lastResult -eq "timeout")
+            {
+                Write-RelaxedIT "[DEFER] ""$($item.Id)"" $($item.Available): installer hung $($known.failCount)x in a row - next try $($script:TimeoutRetryHours) h after the last one or with a newer version"
+            }
+            else
+            {
+                Write-RelaxedIT "[DEFER] ""$($item.Id)"" failed $($known.failCount)x in a row - next try $($script:FailRetryHours) h after the last one"
+            }
         }
         elseif ($processes.Count -gt 0 -and (Get-Process -Name $processes -ErrorAction SilentlyContinue))
         {
@@ -871,19 +957,26 @@ function RelaxedIT.3rdParty.Update
             {
                 $chocoArgs = @("upgrade", $item.Id, "-y", "--no-progress")
                 if ($app -and $app.params) { $chocoArgs += @("--params", $app.params) }
-                $toolOut = @(& $choco @chocoArgs 2>&1 | ForEach-Object { "$_" })
-                $exitCode = $LASTEXITCODE
+                $r = Invoke-RelaxedITTool -FilePath $choco -Arguments $chocoArgs -TimeoutMinutes $PackageTimeoutMinutes
             }
             else
             {
-                $r = Invoke-RelaxedITWinget -Arguments @("upgrade", "--id", $item.Id, "--exact", "--silent",
+                $r = Invoke-RelaxedITWinget -TimeoutMinutes $PackageTimeoutMinutes -Arguments @("upgrade", "--id", $item.Id, "--exact", "--silent",
                     "--accept-source-agreements", "--accept-package-agreements", "--disable-interactivity")
-                $exitCode = $r.ExitCode
-                $toolOut = $r.Lines
             }
-            $result = Get-RelaxedITUpgradeResult -Engine $item.Engine -ExitCode $exitCode
-            Write-RelaxedIT "[$($result.ToUpper())] ""$($item.Id)"" (exit $exitCode)"
-            if ($result -eq "failed")
+            $exitCode = $r.ExitCode
+            $toolOut = $r.Lines
+            if ($r.TimedOut)
+            {
+                $result = "timeout"
+                Write-RelaxedIT "[TIMEOUT] ""$($item.Id)"" $($item.Available): installer did not finish within $PackageTimeoutMinutes min -> killed, next package"
+            }
+            else
+            {
+                $result = Get-RelaxedITUpgradeResult -Engine $item.Engine -ExitCode $exitCode
+                Write-RelaxedIT "[$($result.ToUpper())] ""$($item.Id)"" (exit $exitCode)"
+            }
+            if ($result -in @("failed", "timeout"))
             {
                 # why it failed, right in our log (choco keeps the full story in its own log)
                 Write-RelaxedIT "[ERR] $($item.Engine) output ""$($item.Id)"": $(Get-RelaxedITTailText -Lines $toolOut -Count 15)"
@@ -897,6 +990,10 @@ function RelaxedIT.3rdParty.Update
                 Time = $now.ToString("o"); Engine = $item.Engine; Id = $item.Id; Name = $item.Name
                 From = $item.Current; To = $item.Available; Result = $result; ExitCode = $exitCode
             })
+        # keep the pending list on disk after every package: if the task still kills this process,
+        # the next run knows what hung (failCount) and can skip it
+        $state.pending = @($pending)
+        try { Write-RelaxedITJsonFile -InputObject $state -Path $statePath } catch { Write-RelaxedIT "[WRN] state.json not written: $($_.Exception.Message)" }
     }
 
     # apps that are no longer outdated (updated elsewhere / uninstalled) leave the pending list
@@ -940,7 +1037,8 @@ function RelaxedIT.3rdParty.Update
     $state.lastRun = [pscustomobject]@{
         time = $now.ToString("o"); onlyRequested = [bool]$OnlyRequested
         outdated = $outdated.Count; ok = @($history | Where-Object { $_.Result -eq "ok" }).Count
-        busy = @($history | Where-Object { $_.Result -eq "busy" }).Count; failed = @($history | Where-Object { $_.Result -eq "failed" }).Count
+        busy = @($history | Where-Object { $_.Result -eq "busy" }).Count; failed = @($history | Where-Object { $_.Result -in @("failed", "timeout") }).Count
+        timeout = @($history | Where-Object { $_.Result -eq "timeout" }).Count
         deferred = @($history | Where-Object { $_.Result -eq "deferred" }).Count
         engines = "$enginesOk/$enginesTried"
     }

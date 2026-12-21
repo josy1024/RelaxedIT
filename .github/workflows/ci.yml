@@ -5,6 +5,10 @@ on:
     branches: [main, "feature/**"]
   pull_request:
 
+# never send real telemetry from CI (tests set it too, this is the second line of defense)
+env:
+  RELAXEDIT_TELEMETRY: "0"
+
 permissions:
   contents: read
 
