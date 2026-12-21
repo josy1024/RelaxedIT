@@ -450,6 +450,21 @@ Describe "Telemetry (opt-in, fire and forget)" {
         $p.PSObject.Properties.Name | Should -Not -Contain "computer"
     }
 
+    It "payload says why a run ended with Error: whole patch killed, crash, or single installers timed out" {
+        $run = [pscustomobject]@{ version = "0.1.9"; ring = 0; action = "Error"; patch = [pscustomobject]@{ exitCode = -1 } }
+        $c = (Get-RelaxedITTelemetryPayload -Run $run -Root $script:troot).counters
+        $c.patchKilled | Should -Be 1
+        $c.Contains("patchCrash") | Should -BeFalse
+        $run.patch = [pscustomobject]@{ exitCode = 1 }
+        (Get-RelaxedITTelemetryPayload -Run $run -Root $script:troot).counters.patchCrash | Should -Be 1
+        $run.action = "DoneWithErrors"
+        $run.patch = [pscustomobject]@{ exitCode = 0; ok = 3; failed = 1; timeout = 1 }
+        $p = Get-RelaxedITTelemetryPayload -Run $run -Root $script:troot
+        $p.counters.patchTimeouts | Should -Be 1
+        $p.counters.Contains("patchKilled") | Should -BeFalse
+        $p.patch.failed | Should -Be 1
+    }
+
     It "sends only finished runs and never throws" {
         Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { throw "offline" }
         $run = [pscustomobject]@{ version = "0.1.6"; ring = 1; action = "Skip" }

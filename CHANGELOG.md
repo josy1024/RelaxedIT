@@ -10,6 +10,22 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Fixed: one hanging installer blocked the whole 3rd party patching (2026-12-21)
+
+Seen on a real client: the winget upgrade of darktable never came back. The task killed the whole patch run after
+120 min, the timestamp stayed old, the next hourly run hung on the same package. Result: an "Error" event every
+few hours and nothing after darktable got patched any more. The existing "defer after 5 failures" never kicked in,
+because the killed run never wrote state.json.
+
+- every package upgrade (choco and winget) has its own timeout (`-PackageTimeoutMinutes`, default 30): the installer
+  process tree is killed, the result is `timeout` (counts as failed), the run goes on with the next package
+- a package that hung 2x in a row is skipped for 7 days, or until a newer version shows up (`[DEFER]` in the log)
+- state.json (pending list) is written after every package, so even a killed run leaves the fail count behind
+- lastRun numbers from an older run are no longer reported for a run that was killed or crashed
+- telemetry counters say why: `patchKilled` (whole run hit the task timeout), `patchCrash` (child failed otherwise),
+  `patchTimeouts` (packages killed, run went on)
+- CI and release workflow set `RELAXEDIT_TELEMETRY=0`: on 2026-12-12 one CI run sent 8 test events (0.0.98, US)
+
 ### Changed: Search-RelaxedCsv, second round of agent feedback (for 0.1.9, 2026-12-21)
 
 - hints only once: in an agent shell (`$env:CLAUDECODE`, override `$env:RelaxedIT_Agent=1/0`) with `-AsText`/`-Count`
