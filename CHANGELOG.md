@@ -10,6 +10,30 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Fixed: self update got stuck without pwsh 7, old modules stayed (2026-12-21)
+
+Seen on an old Dell (Windows PowerShell 5.1, install.ps1 with 0.1.10): `choco install pwsh` failed silently, so the
+installer skipped the module update. Only RelaxedIT + RelaxedIT.Update were on 0.1.10, 3rdParty/AzLog/Tools/EnergySaver
+stayed on 0.0.83, Search was missing, "3rd party: request folder + notify task" broke (`Repair-RelaxedIT3rdParty` does
+not exist in 0.0.83) and the smoke test showed every module red.
+
+- self first: the self update updates RelaxedIT + RelaxedIT.Update first. Was a newer RelaxedIT.Update installed, that
+  new version updates all other modules in a fresh process (its module list, its fixes). Handover fails -> the running
+  version does it (fail-safe). `RELAXEDIT_UPDATE_HANDOVER=1` stops a second handover.
+- no pwsh 7: the installer updates all modules in Windows PowerShell 5.1 instead of skipping them. Import tests run in
+  5.1 where the module allows it; modules that need pwsh (AzLog, EnergySaver) are "not testable" (WRN), never marked bad.
+- bootstrap v5: pwsh missing and not installable -> `Invoke-RelaxedITFallback` in Windows PowerShell 5.1 (self update,
+  self heal, pwsh via MSI at most once a day). Before, the task stopped with exit 3 every hour and the client was cut off
+  from new releases.
+- `Install-RelaxedITPwsh`: choco -> winget -> MSI from the PowerShell GitHub release, every try logs its exit code
+  (choco: last lines + path of chocolatey.log). choco still lists pwsh but pwsh.exe is gone -> `--force` (plain
+  `install` only said "already installed" and ended after 2 s, also in the bootstrap)
+- installer: a too old RelaxedIT.3rdParty gives a clear error instead of "Repair-RelaxedIT3rdParty not recognized";
+  `Import-RelaxedITModuleNewest` re-imports when an older version is already loaded
+- azlog.json: explicit read entries for Users / Authenticated Users / Everyone are removed (`/inheritance:r` only
+  dropped inherited ones, so the smoke test stayed red)
+- log: numbers were invisible in the blue Windows PowerShell 5.1 console (ANSI 35 = its background colour), now 95
+
 ### Fixed: one hanging installer blocked the whole 3rd party patching (2026-12-21)
 
 Seen on a real client: the winget upgrade of darktable never came back. The task killed the whole patch run after

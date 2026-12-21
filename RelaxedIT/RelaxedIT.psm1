@@ -55,7 +55,7 @@ function Get-ColorText
         $text = [regex]::Replace($text, $datePatternDDMMYYYY_slash, { param($match) "$([char]27)[32m$($match.Value)$([char]27)[0m" })   # Green for DD/MM/YYYY
         $text = [regex]::Replace($text, $datePatternDDMMYYYY, { param($match) "$([char]27)[32m$($match.Value)$([char]27)[0m" })   # Green for DD.MM.YYYY
         $text = [regex]::Replace($text, $hourPattern, { param($match) "$([char]27)[32m$($match.Value)$([char]27)[0m" })   # Green for HH:MM:SS
-        $text = [regex]::Replace($text, $digitPattern, { param($match) "$([char]27)[35m$($match.Value)$([char]27)[0m" })  # DarkMagenta
+        $text = [regex]::Replace($text, $digitPattern, { param($match) "$([char]27)[95m$($match.Value)$([char]27)[0m" })  # bright magenta: 35 (DarkMagenta) is the background colour of the Windows PowerShell 5.1 console, numbers were invisible
         $text = [regex]::Replace($text, $varPattern, { param($match) "$([char]27)[93m$($match.Value)$([char]27)[0m" }) # @variablename
         $text = [regex]::Replace($text, $quotePattern, { param($match) "$([char]27)[96m$($match.Value)$([char]27)[0m" })  # Cyan
         $text = [regex]::Replace($text, $bluePattern, { param($match) "$([char]27)[34m$($match.Value)$([char]27)[0m" })  # blue
