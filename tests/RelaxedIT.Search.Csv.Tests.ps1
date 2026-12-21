@@ -14,12 +14,15 @@ BeforeAll {
     $env:RelaxedIT_ContextFile = Join-Path $script:tmp "context.jsonl"
     # tests may run in an agent shell (CLAUDECODE=1): write the context anyway
     $env:RelaxedIT_NoSave = "0"
+    # hints as warnings (not agent shell), the agent case is tested on its own
+    $env:RelaxedIT_Agent = "0"
 }
 
 AfterAll {
     Remove-Item -Path $script:tmp -Recurse -Force -ErrorAction SilentlyContinue
     $env:RelaxedIT_ContextFile = $null
     $env:RelaxedIT_NoSave = $null
+    $env:RelaxedIT_Agent = $null
     $env:RelaxedIT_Csv = $null
     $env:RelaxedIT_Kontext = $null
     $global:RelaxedITContext = $null
@@ -52,7 +55,7 @@ Describe "Search-RelaxedCsv -Id" {
     }
 
     It "returns nothing for an unknown id" {
-        @(Search-RelaxedCsv -Id 99999 -Path $script:people -NoSave).Count | Should -Be 0
+        @(Search-RelaxedCsv -Id 99999 -Path $script:people -NoSave -WarningAction SilentlyContinue).Count | Should -Be 0
     }
 
     It "answers as TSV with line number (-AsText)" {
@@ -319,11 +322,30 @@ Describe "Search-RelaxedCsv agent feedback (0.1.8)" {
         [System.IO.File]::WriteAllLines((Join-Path $script:multi "sub/personen.csv"), [string[]]@("Name;Ort", "Josy;Wien"), $u)
     }
 
-    It "warns when the pattern has | (literal, no regex) and says so in -AsText" {
+    It "warns when the pattern has | (literal, no regex)" {
         $t = Search-RelaxedCsv 'fadenheft|pappband' -Path $script:multi -AsText -NoSave -WarningVariable w -WarningAction SilentlyContinue
         "$w" | Should -Match "'fadenheft','pappband'"
         $t | Should -Match '\(keine Treffer\)'
-        $t | Should -Match 'Hinweis: Pattern ist Text, kein Regex'
+        $t | Should -Not -Match 'Hinweis'          # only once: warning, not also in the text
+    }
+
+    It "agent shell: the hint comes once, as line in the text, no warning" {
+        $env:RelaxedIT_Agent = "1"
+        try
+        {
+            $t = Search-RelaxedCsv 'fadenheft|pappband' -Path $script:multi -AsText -NoSave -WarningVariable w
+            @($w).Count | Should -Be 0
+            ([regex]::Matches($t, 'Hinweis: Pattern ist Text')).Count | Should -Be 1
+            $c = Search-RelaxedCsv fadenheft -Select Auftragsnummer, Kalk_X -Path $script:multi -Count -NoSave -WarningVariable w2
+            @($w2).Count | Should -Be 0
+            $t2 = Search-RelaxedCsv fadenheft -Select Auftragsnummer, Kalk_X -Path $script:multi -AsText -NoSave -WarningVariable w3
+            @($w3).Count | Should -Be 0
+            $t2 | Should -Match "Hinweis: Spalte fehlt: 'Kalk_X'"
+            # objects have no text: warning
+            Search-RelaxedCsv 'a|b' -Path $script:multi -NoSave -WarningVariable w4 -WarningAction SilentlyContinue | Out-Null
+            @($w4).Count | Should -Be 1
+        }
+        finally { $env:RelaxedIT_Agent = "0" }
     }
 
     It "a literal | still finds the text a|b" {
@@ -397,5 +419,45 @@ Describe "Search-RelaxedCsv agent feedback (0.1.8)" {
         $t = Search-RelaxedCsv -Where { $_.Art -eq "Fadenheft" -and $_.Beschr -ne "das ist ein sehr langer Text, den keiner im Kopf braucht" } -Path $script:multi -AsText -NoSave
         ($t -split "`n")[0].Length | Should -BeLessThan 160
         $t | Should -Match '\.\.\."'
+    }
+}
+
+Describe "Search-RelaxedCsv agent feedback 2 (0.1.9)" {
+    BeforeAll {
+        $script:k = Join-Path $script:tmp "kalk.csv"
+        $lines = @(
+            'Auftragsnummer;Kalk_Auflage;Kalk_Auflage_Alt;Kalk_Aufl;Kalk_Staffel;Kalk_Bogen;Kalk_Format;Kalk_Farben;Kalk_Papier;Kalk_Preis;Datum'
+            'A137230;400,0;300;1;a;b;c;d;e;5,5600;2026-03-31T00:00:00'
+            'A137231;1.000;2;3;a;b;c;d;e;28,850;2026-03-31T14:05:00'
+        )
+        [System.IO.File]::WriteAllLines($script:k, [string[]]$lines, (New-Object System.Text.UTF8Encoding($true)))
+    }
+
+    It "similar columns by edit distance, the nearest first, at most 3" {
+        Search-RelaxedCsv -Id A137230 -IdColumn Auftragsnummer -Select Kalk_Auflge -Path $script:k -AsText -NoSave -WarningVariable w -WarningAction SilentlyContinue | Out-Null
+        "$w" | Should -Match 'Ähnlich: Kalk_Auflge -> Kalk_Auflage, Kalk_Aufl \(-Columns'
+        "$w" | Should -Not -Match 'Kalk_Staffel|Kalk_Farben'     # not "everything with Kalk_"
+    }
+
+    It "-Id: ids without a hit are named (text line, warning for objects)" {
+        $t = Search-RelaxedCsv -Id 'A137230', 'MA142248' -IdColumn Auftragsnummer -Select Auftragsnummer -Path $script:k -AsText -NoSave
+        $t | Should -Match '(?m)^Ohne Treffer \(-Id\): MA142248\r?$'
+        (Search-RelaxedCsv -Id 'A137230', 'MA142248' -IdColumn Auftragsnummer -Path $script:k -Count -NoSave) | Out-String | Should -Match 'Ohne Treffer \(-Id\): MA142248'
+        $r = @(Search-RelaxedCsv -Id 'A137230', 'MA142248' -IdColumn Auftragsnummer -Path $script:k -NoSave -WarningVariable w -WarningAction SilentlyContinue)
+        $r.Count | Should -Be 1
+        "$w" | Should -Match 'MA142248'
+        Search-RelaxedCsv -Id 'A137230' -IdColumn Auftragsnummer -Path $script:k -AsText -NoSave | Should -Not -Match 'Ohne Treffer'
+    }
+
+    It "-AsText is compact by default: 400,0 -> 400, 5,5600 -> 5,56, midnight dropped; 1.000 / 28,850 stay" {
+        $t = Search-RelaxedCsv -Id A137230, A137231 -IdColumn Auftragsnummer -Select Auftragsnummer, Kalk_Auflage, Kalk_Preis, Datum -Path $script:k -AsText -NoSave
+        $t | Should -Match "(?m)^2\tA137230\t400\t5,56\t2026-03-31\r?$"
+        $t | Should -Match "(?m)^3\tA137231\t1.000\t28,850\t2026-03-31T14:05:00\r?$"
+    }
+
+    It "-Compact:`$false keeps the cells as they are, objects are never changed" {
+        $t = Search-RelaxedCsv -Id A137230 -IdColumn Auftragsnummer -Select Kalk_Auflage, Datum -Path $script:k -AsText -Compact:$false -NoSave
+        $t | Should -Match "(?m)^2\t400,0\t2026-03-31T00:00:00\r?$"
+        @(Search-RelaxedCsv -Id A137230 -IdColumn Auftragsnummer -Path $script:k -NoSave)[0].Kalk_Auflage | Should -Be "400,0"
     }
 }
