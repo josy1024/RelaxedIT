@@ -26,6 +26,15 @@ because the killed run never wrote state.json.
   `patchTimeouts` (packages killed, run went on)
 - CI and release workflow set `RELAXEDIT_TELEMETRY=0`: on 2026-12-12 one CI run sent 8 test events (0.0.98, US)
 
+### Changed: Search-RelaxedCsv, second round of agent feedback (for 0.1.9, 2026-12-21)
+
+- hints only once: in an agent shell (`$env:CLAUDECODE`, override `$env:RelaxedIT_Agent=1/0`) with `-AsText`/`-Count`
+  as `Hinweis:` line in the text and no warning; otherwise only the warning (before: both, ~200 chars per call).
+- missing column: similar names ranked by edit distance, at most 3 (`Kalk_Auflge -> Kalk_Auflage, ...`), not "everything with Kalk_".
+- `-Id`: ids without a hit are named (`Ohne Treffer (-Id): MA142248`), line in `-AsText`/`-Count`, warning for objects.
+- `-AsText` is compact by default: `400,0` -> `400`, `5,5600` -> `5,56`, `2026-03-31T00:00:00` -> `2026-03-31`.
+  Exactly 3 digits after the separator stay (`1.000` can be thousands). `-Compact:$false` = cells as they are. Objects are not changed.
+
 ### Changed: Search-RelaxedCsv after feedback from real agent runs (for 0.1.8, 2026-12-17)
 
 Feedback: 6 agents on PrintPlus exports (47 columns, 2.5 MB). What cost them extra calls:

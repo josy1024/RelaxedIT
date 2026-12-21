@@ -201,6 +201,9 @@ WARNING: Pattern ist Text, kein Regex: '|' wird wörtlich gesucht. Mehrere Begri
 Hinweis: Pattern ist Text, kein Regex: '|' wird wörtlich gesucht. Mehrere Begriffe als Array: 'zoombox','flowdesk' (oder -Regex).
 ```
 
+Hinweise kommen nur einmal: in einer Agenten-Shell (`$env:CLAUDECODE`, übersteuern mit `$env:RelaxedIT_Agent=1/0`) mit `-AsText`/`-Count`
+als `Hinweis:`-Zeile im Text und ohne Warnung, sonst nur als Warnung.
+
 Richtig: `Search-RelaxedCsv zoombox, flowdesk ...` oder `Search-RelaxedCsv 'zoombox|flowdesk' -Regex ...` (beides 16 Treffer).
 `-Query` geht als Alias für den Begriff.
 
@@ -222,7 +225,7 @@ MOCK_DATA_SW.csv (5 Spalten): id, company, email, name, version
 MOCK_DATA.csv (6 Spalten): id, first_name, last_name, email, gender, ip_address
 ```
 
-Fehlende Spalten kommen als eine Warnung je Aufruf, mit Vorschlag:
+Fehlende Spalten kommen als eine Warnung je Aufruf, mit den (höchstens 3) nächsten Namen nach Tippabstand:
 
 ```text
 WARNING: Spalte fehlt: 'mail' (in 2 Datei(en) mit Treffern). Ähnlich: mail -> email (-Columns zeigt alle)
@@ -243,6 +246,11 @@ Zeile	id	name	version
 444	443	Flowdesk	1.0
 712	711	Zoolab	0.1.6
 ```
+
+`-Id` mit mehreren Werten sagt, welche nichts gefunden haben, z.B. `Ohne Treffer (-Id): MA142248`.
+
+`-AsText` kürzt Werte ohne sie zu ändern: `400,0` -> `400`, `5,5600` -> `5,56`, `2026-03-31T00:00:00` -> `2026-03-31`.
+Genau 3 Stellen nach dem Trenner bleiben stehen (`1.000` kann Tausender sein). `-Compact:$false` zeigt die Zellen wie in der Datei.
 
 Operatoren in der Kurzform: `-eq -ne -lt -le -gt -ge -like -notlike -match -notmatch`, verbunden mit `-and` / `-or`.
 Alles andere wird als normaler PowerShell-Ausdruck mit `$_` genommen.
