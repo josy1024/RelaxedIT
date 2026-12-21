@@ -63,8 +63,12 @@ function Repair-Pwsh
     $choco = Join-Path $env:ProgramData "chocolatey\bin\choco.exe"
     if (Test-Path -Path $choco)
     {
-        Write-BootstrapLog "[REPAIR] pwsh missing -> choco install pwsh"
-        & $choco install pwsh -y --no-progress | Out-Null
+        # choco still lists pwsh but pwsh.exe is gone: plain install ends with "already installed" -> --force
+        $chocoArgs = @("install", "pwsh", "-y", "--no-progress")
+        if (Test-Path -Path (Join-Path $env:ProgramData "chocolatey\lib\pwsh")) { $chocoArgs += "--force" }
+        Write-BootstrapLog "[REPAIR] pwsh missing -> choco $($chocoArgs -join ' ')"
+        $out = @(& $choco @chocoArgs 2>&1)
+        Write-BootstrapLog "[REPAIR] choco rc $LASTEXITCODE : $((@($out | Select-Object -Last 3)) -join ' | ')"
     }
     if (-not (Get-PwshPath))
     {

@@ -26,7 +26,8 @@ not exist in 0.0.83) and the smoke test showed every module red.
   self heal, pwsh via MSI at most once a day). Before, the task stopped with exit 3 every hour and the client was cut off
   from new releases.
 - `Install-RelaxedITPwsh`: choco -> winget -> MSI from the PowerShell GitHub release, every try logs its exit code
-  (choco: last lines + path of chocolatey.log)
+  (choco: last lines + path of chocolatey.log). choco still lists pwsh but pwsh.exe is gone -> `--force` (plain
+  `install` only said "already installed" and ended after 2 s, also in the bootstrap)
 - installer: a too old RelaxedIT.3rdParty gives a clear error instead of "Repair-RelaxedIT3rdParty not recognized";
   `Import-RelaxedITModuleNewest` re-imports when an older version is already loaded
 - azlog.json: explicit read entries for Users / Authenticated Users / Everyone are removed (`/inheritance:r` only

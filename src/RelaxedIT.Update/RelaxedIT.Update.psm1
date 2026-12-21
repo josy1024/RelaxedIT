@@ -128,8 +128,17 @@ function Install-RelaxedITPwsh
         $choco = Get-RelaxedITChocoPath
         if ($choco)
         {
+            # choco still lists pwsh (old install, pwsh removed later): "install" just says "already installed" and
+            # ends after 2 s without pwsh. Then --force.
+            $chocoArgs = @("install", "pwsh", "-y", "--no-progress")
+            $chocoLib = Join-Path (Split-Path -Path (Split-Path -Path $choco -Parent) -Parent) "lib\pwsh"
+            if (Test-Path -Path $chocoLib)
+            {
+                $chocoArgs += "--force"
+                Write-RelaxedIT -logtext "[INF] choco lists pwsh as installed, but pwsh.exe is missing -> reinstall with --force"
+            }
             Write-RelaxedIT -logtext "[INF] installing pwsh 7 via choco"
-            $out = @(& $choco install pwsh -y --no-progress 2>&1)
+            $out = @(& $choco @chocoArgs 2>&1)
             $rc = $LASTEXITCODE
             $pwsh = Get-RelaxedITPwshPath
             if ($pwsh) { Write-RelaxedIT -logtext "[OK] pwsh 7 installed via choco (rc $rc): ""$pwsh"""; return $pwsh }
