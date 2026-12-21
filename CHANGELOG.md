@@ -10,6 +10,30 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Added: watchdog task, the second leg of the self update (2026-12-21)
+
+Lesson learned from the old Dell: whoever updates the updater must not depend on what it updates. bootstrap v4 needed
+pwsh 7 to ever get to v5, pwsh was gone, so the client was cut off for good.
+
+- `watchdog.ps1` (WatchdogVersion 1): Windows PowerShell 5.1 only, loads no RelaxedIT module, needs no pwsh.
+  Task `\RelaxedIT\RelaxedIT Watchdog` (SYSTEM, daily 12:40 + at startup with 2 h delay).
+- checks: main task there and enabled, bootstrap.ps1 there/parses/not older than the module's, run.json younger than
+  72 h (= the module task really ran in pwsh). Healthy -> does nothing, sends nothing.
+- stuck -> at most every 20 h: RelaxedIT + RelaxedIT.Update from the PowerShell Gallery (only when the ring allows a
+  newer one), bootstrap.ps1 from the newest installed RelaxedIT.Update, enable/start the main task, task missing ->
+  run bootstrap.ps1 once (its self heal registers the task again).
+- no new download source: the watchdog only uses the PowerShell Gallery (same trust as the normal self update) and
+  files of installed modules. A raw script URL with SYSTEM rights would be a new supply chain door.
+- telemetry (opt-out like the module): app `relaxedit-watchdog`, action `Error` with the reasons as counters
+  (`noTask`, `taskDisabled`, `noBootstrap`, `badBootstrap`, `oldBootstrap`, `noRun`, `staleRun`, `noPwsh`,
+  `modulesUpdated`, `bootstrapReplaced`, `hoursSinceRun`, `bootstrapVersion`, `watchdogVersion`), one `Done` with
+  `recovered` when a stuck client works again. If `ALLOWED_APPS` is set in the worker, add `relaxedit-watchdog`.
+- installed by the self heal (`Repair-RelaxedITInstallation`, every task run) and by the installer, smoke test shows
+  `watchdog.ps1` + `watchdog task` (WRN only). Missing watchdog.ps1 is restored from the module by the task itself.
+- limit: a client whose RelaxedIT.Update code never runs (bootstrap v4 without pwsh) does not get the watchdog this way.
+  Those need install.ps1 once. bootstrap v5 clients always run module code (pwsh or 5.1 fallback), so they get it.
+- log `logs\watchdog_yyyy-MM.log`, state `watchdog.json`, manual test: `powershell -File watchdog.ps1 -CheckOnly`
+
 ### Fixed: self update got stuck without pwsh 7, old modules stayed (2026-12-21)
 
 Seen on an old Dell (Windows PowerShell 5.1, install.ps1 with 0.1.10): `choco install pwsh` failed silently, so the

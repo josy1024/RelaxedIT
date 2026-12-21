@@ -12,6 +12,9 @@ $script:RelaxedITTaskName = "RelaxedIT Update Task"
 $script:RelaxedITTaskPath = "\RelaxedIT\"
 # bump when the task definition changes: self heal re-registers a task with an older tag
 $script:RelaxedITTaskTag = "[task-v2]"
+# second, tiny SYSTEM task: checks the main task once a day and repairs the update chain (watchdog.ps1, PS 5.1 only)
+$script:RelaxedITWatchdogTaskName = "RelaxedIT Watchdog"
+$script:RelaxedITWatchdogTaskTag = "[watchdog-v1]"
 # must stay above the sum of the step timeouts (self update + resources + patch 120 min + drivers 20 min)
 $script:RelaxedITTaskLimitHours = 4
 
@@ -1018,16 +1021,73 @@ function Set-RelaxedITSecretAcl
     return $true
 }
 
-function Get-RelaxedITBootstrapVersion
+function Get-RelaxedITScriptVersion
 {
-    param ([string]$Path)
-    if (-not (Test-Path -Path $Path)) { return 0 }
-    $line = Get-Content -Path $Path -TotalCount 5 | Where-Object { $_ -match '^#\s*BootstrapVersion:\s*(\d+)' } | Select-Object -First 1
-    if ($line -and ($line -match '^#\s*BootstrapVersion:\s*(\d+)'))
+    <#
+    .SYNOPSIS
+        Version line of a static script in its first 5 lines: "# BootstrapVersion: 5", "# WatchdogVersion: 1". 0 = none.
+    #>
+    param (
+        [string]$Path,
+        [string]$Tag = "BootstrapVersion"
+    )
+    if (-not $Path -or -not (Test-Path -Path $Path)) { return 0 }
+    $pattern = '^#\s*' + [regex]::Escape($Tag) + ':\s*(\d+)'
+    $line = Get-Content -Path $Path -TotalCount 5 | Where-Object { $_ -match $pattern } | Select-Object -First 1
+    if ($line -and ($line -match $pattern))
     {
         return [int]$Matches[1]
     }
     return 0
+}
+
+function Get-RelaxedITBootstrapVersion
+{
+    param ([string]$Path)
+    return (Get-RelaxedITScriptVersion -Path $Path -Tag "BootstrapVersion")
+}
+
+function Install-RelaxedITScript
+{
+    <#
+    .SYNOPSIS
+        Copies a static script (bootstrap.ps1, watchdog.ps1) from the module to C:\ProgramData\RelaxedIT. Only replaces
+        an existing one when the module ships a higher version (-Tag line) that parses without errors (or with -Force).
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Tag,
+        [switch]$Force,
+        [string]$Destination = (Join-Path $script:RelaxedITRoot $Name)
+    )
+    $source = Join-Path $PSScriptRoot $Name
+    if (-not (Test-Path -Path $source))
+    {
+        Write-RelaxedIT -logtext "[ERR] $Name missing in module folder ""$PSScriptRoot""" -ForegroundColor Red
+        return $false
+    }
+
+    $srcVer = Get-RelaxedITScriptVersion -Path $source -Tag $Tag
+    $dstVer = Get-RelaxedITScriptVersion -Path $Destination -Tag $Tag
+    if (-not $Force -and (Test-Path -Path $Destination) -and $srcVer -le $dstVer)
+    {
+        return $true
+    }
+
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0)
+    {
+        Write-RelaxedIT -logtext "[ERR] $Name v$srcVer has parse errors, keeping v$dstVer" -ForegroundColor Red
+        return $false
+    }
+
+    $dir = Split-Path -Path $Destination
+    if (-not (Test-Path -Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Copy-Item -Path $source -Destination "$Destination.new" -Force
+    Move-Item -Path "$Destination.new" -Destination $Destination -Force
+    Write-RelaxedIT -logtext "[INF] $Name v$dstVer -> v$srcVer installed: ""$Destination"""
+    return $true
 }
 
 function Install-RelaxedITBootstrap
@@ -1041,44 +1101,38 @@ function Install-RelaxedITBootstrap
         [switch]$Force,
         [string]$Destination = (Join-Path $script:RelaxedITRoot "bootstrap.ps1")
     )
-    $source = Join-Path $PSScriptRoot "bootstrap.ps1"
-    if (-not (Test-Path -Path $source))
-    {
-        Write-RelaxedIT -logtext "[ERR] bootstrap.ps1 missing in module folder ""$PSScriptRoot""" -ForegroundColor Red
-        return $false
-    }
+    return (Install-RelaxedITScript -Name "bootstrap.ps1" -Tag "BootstrapVersion" -Force:$Force -Destination $Destination)
+}
 
-    $srcVer = Get-RelaxedITBootstrapVersion -Path $source
-    $dstVer = Get-RelaxedITBootstrapVersion -Path $Destination
-    if (-not $Force -and (Test-Path -Path $Destination) -and $srcVer -le $dstVer)
-    {
-        return $true
-    }
-
-    $parseErrors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$parseErrors)
-    if ($parseErrors -and $parseErrors.Count -gt 0)
-    {
-        Write-RelaxedIT -logtext "[ERR] bootstrap.ps1 v$srcVer has parse errors, keeping v$dstVer" -ForegroundColor Red
-        return $false
-    }
-
-    $dir = Split-Path -Path $Destination
-    if (-not (Test-Path -Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    Copy-Item -Path $source -Destination "$Destination.new" -Force
-    Move-Item -Path "$Destination.new" -Destination $Destination -Force
-    Write-RelaxedIT -logtext "[INF] bootstrap.ps1 v$dstVer -> v$srcVer installed: ""$Destination"""
-    return $true
+function Install-RelaxedITWatchdog
+{
+    <#
+    .SYNOPSIS
+        Copies watchdog.ps1 from the module to C:\ProgramData\RelaxedIT (higher WatchdogVersion only, or -Force).
+    .DESCRIPTION
+        The watchdog is the second leg: Windows PowerShell 5.1 only, no RelaxedIT module, no pwsh. Once a day it checks
+        that the main task really runs and repairs bootstrap.ps1, the core modules and the task when not.
+        See the header of watchdog.ps1.
+    #>
+    param (
+        [switch]$Force,
+        [string]$Destination = (Join-Path $script:RelaxedITRoot "watchdog.ps1")
+    )
+    return (Install-RelaxedITScript -Name "watchdog.ps1" -Tag "WatchdogVersion" -Force:$Force -Destination $Destination)
 }
 
 function Get-RelaxedITTaskCommand
 {
     <#
     .SYNOPSIS
-        What the SYSTEM task runs (Windows PowerShell 5.1): bootstrap.ps1, and when that file is gone, it first copies
-        it back from the newest installed RelaxedIT.Update (Program Files, admin only). So a deleted bootstrap heals itself.
-        Exit code 5 = bootstrap missing and no module to restore it from.
+        What a SYSTEM task runs (Windows PowerShell 5.1): bootstrap.ps1 (main task) or watchdog.ps1 (watchdog task).
+        When that file is gone, it first copies it back from the newest installed RelaxedIT.Update (Program Files,
+        admin only). So a deleted script heals itself. Exit code 5 = script missing and no module to restore it from.
     #>
+    param (
+        [ValidateSet("bootstrap.ps1", "watchdog.ps1")][string]$Script = "bootstrap.ps1"
+    )
+    $log = $Script -replace '\.ps1$', '_'
     return @'
 $b = Join-Path $env:ProgramData 'RelaxedIT\bootstrap.ps1'
 if (-not (Test-Path $b))
@@ -1104,7 +1158,7 @@ if (-not (Test-Path $b))
 }
 & $b
 exit $LASTEXITCODE
-'@
+'@.Replace('bootstrap.ps1', $Script).Replace("'bootstrap_'", "'$log'")
 }
 
 function Register-RelaxedITTask
@@ -1149,6 +1203,59 @@ function Register-RelaxedITTask
     }
 }
 
+function Register-RelaxedITWatchdogTask
+{
+    <#
+    .SYNOPSIS
+        Creates or replaces the watchdog task (SYSTEM, Windows PowerShell 5.1, runs watchdog.ps1).
+    .DESCRIPTION
+        Triggers: daily 12:40 (StartWhenAvailable catches up a missed day) and at startup with 2 h delay, so the main task
+        gets its chance first. Independent from the main task on purpose: other name, other script, no pwsh, no module.
+    #>
+    $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-RelaxedITTaskCommand -Script "watchdog.ps1")))
+    $action = New-ScheduledTaskAction -Execute $powershell `
+        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encoded"
+
+    $daily = New-ScheduledTaskTrigger -Daily -At ((Get-Date).Date.AddHours(12).AddMinutes(40)) -RandomDelay (New-TimeSpan -Minutes 30)
+    $startup = New-ScheduledTaskTrigger -AtStartup
+    $startup.Delay = "PT2H"
+
+    # a missing main task means the watchdog runs bootstrap.ps1 itself (up to its own 225 min limit)
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -RunOnlyIfNetworkAvailable -DontStopOnIdleEnd `
+        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours ($script:RelaxedITTaskLimitHours + 1))
+
+    $principal = New-ScheduledTaskPrincipal -UserId "S-1-5-18" -LogonType ServiceAccount -RunLevel Highest
+
+    try
+    {
+        Register-ScheduledTask -TaskName $script:RelaxedITWatchdogTaskName -TaskPath $script:RelaxedITTaskPath `
+            -Description "RelaxedIT: daily check of the update task, repairs bootstrap/modules/task (runs watchdog.ps1) $($script:RelaxedITWatchdogTaskTag)" `
+            -Action $action -Trigger $daily, $startup -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
+        Write-RelaxedIT -logtext "[INF] scheduled task ""$($script:RelaxedITTaskPath)$($script:RelaxedITWatchdogTaskName)"" registered."
+        return $true
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext ("[ERR] Could not register watchdog task: " + $_.Exception.Message) -ForegroundColor Red
+        return $false
+    }
+}
+
+function Test-RelaxedITWatchdogTask
+{
+    <#
+    .SYNOPSIS
+        $true when the watchdog task exists, is enabled and has the current definition (tag in the description).
+    #>
+    $task = Get-ScheduledTask -TaskName $script:RelaxedITWatchdogTaskName -TaskPath $script:RelaxedITTaskPath -ErrorAction SilentlyContinue
+    if (-not $task) { return $false }
+    if ($task.State -eq "Disabled") { return $false }
+    if (-not "$($task.Description)".Contains($script:RelaxedITWatchdogTaskTag)) { return $false }
+    return $true
+}
+
 function RelaxedIT.Update.Task.Install
 {
     # kept for compatibility (older installers call this name)
@@ -1182,6 +1289,13 @@ function Repair-RelaxedITInstallation
     {
         Write-RelaxedIT -logtext "[REPAIR] scheduled task missing or changed -> register again" -ForegroundColor Yellow
         $null = Register-RelaxedITTask
+    }
+    # second leg: watchdog (5.1 only), so the update chain can heal even when bootstrap/pwsh/this module stop working
+    $null = Install-RelaxedITWatchdog
+    if (-not (Test-RelaxedITWatchdogTask))
+    {
+        Write-RelaxedIT -logtext "[REPAIR] watchdog task missing or changed -> register again" -ForegroundColor Yellow
+        $null = Register-RelaxedITWatchdogTask
     }
     # 3rd party part: data folder ACL (request\ user writable) + user notify task
     try { Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty } catch { Write-RelaxedIT -logtext "[WRN] RelaxedIT.3rdParty not loadable: $($_.Exception.Message)" }
@@ -1307,6 +1421,10 @@ function RelaxedIT.Resources.OneclickInstall
 
     $null = Invoke-RelaxedITStep "Bootstrap" { $null = Install-RelaxedITBootstrap -Force }
     $null = Invoke-RelaxedITStep "Scheduled task" { $null = Register-RelaxedITTask }
+    $null = Invoke-RelaxedITStep "Watchdog" {
+        if (-not (Install-RelaxedITWatchdog -Force)) { throw "watchdog.ps1 not installed" }
+        if (-not (Register-RelaxedITWatchdogTask)) { throw "watchdog task not registered" }
+    }
     $null = Invoke-RelaxedITStep "3rd party: request folder + notify task" {
         # by path: this runs in Windows PowerShell 5.1 (install.ps1), which does not see pwsh's module folder
         Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty
@@ -1390,6 +1508,11 @@ function Test-RelaxedITInstallation
     Add-Check "bootstrap.ps1" ($bootVer -gt 0) "v$bootVer"
 
     Add-Check "scheduled task" (Test-RelaxedITTask) "$($script:RelaxedITTaskPath)$($script:RelaxedITTaskName)"
+
+    # WRN only: the watchdog is the safety net, the client patches without it
+    $wdVer = Get-RelaxedITScriptVersion -Path (Join-Path $script:RelaxedITRoot "watchdog.ps1") -Tag "WatchdogVersion"
+    Add-Check "watchdog.ps1" ($wdVer -gt 0) "v$wdVer" "WRN"
+    Add-Check "watchdog task" (Test-RelaxedITWatchdogTask) "$($script:RelaxedITTaskPath)$($script:RelaxedITWatchdogTaskName)" "WRN"
 
     $notifyOk = $false
     try

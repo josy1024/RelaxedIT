@@ -29,6 +29,7 @@ Describe "build.ps1" {
         }
         Get-Content -Raw -Path (Join-Path $script:out "RelaxedIT/RelaxedIT.psm1") | Should -Match '\$ver = "9\.8\.7"'
         Test-Path (Join-Path $script:out "RelaxedIT.Update/bootstrap.ps1") | Should -BeTrue
+        Test-Path (Join-Path $script:out "RelaxedIT.Update/watchdog.ps1") | Should -BeTrue
         (Import-PowerShellDataFile -Path (Join-Path $script:repo "RelaxedIT/RelaxedIT.psd1")).ModuleVersion | Should -Be $before
     }
 }
