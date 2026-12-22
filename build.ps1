@@ -48,6 +48,7 @@ $modules = @(
     @{ Name = "RelaxedIT.3rdParty"; Path = (Join-Path $PSScriptRoot "src/RelaxedIT.3rdParty") }
     @{ Name = "RelaxedIT.EnergySaver"; Path = (Join-Path $PSScriptRoot "src/RelaxedIT.EnergySaver") }
     @{ Name = "RelaxedIT.Search"; Path = (Join-Path $PSScriptRoot "src/RelaxedIT.Search") }
+    @{ Name = "RelaxedIT.ConsoleMenu"; Path = (Join-Path $PSScriptRoot "src/RelaxedIT.ConsoleMenu") }
     @{ Name = "RelaxedIT.Update"; Path = (Join-Path $PSScriptRoot "src/RelaxedIT.Update") }
 )
 
