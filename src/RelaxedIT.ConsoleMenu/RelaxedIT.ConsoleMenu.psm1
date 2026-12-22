@@ -184,4 +184,4 @@ function Invoke-CursorMenu([string]$name, $items) {
 }
 
 
-Export-ModuleMember -Function Show-SafeColorText, Get-SemanticColor, Write-MenuItem, Read-MenuChoice, New-MenuItem, Move-MenuSelection, Invoke-CursorMenu
+Export-ModuleMember -Function Show-SafeColorText, Get-SemanticColor, Get-PlainText, Write-MenuItem, Read-MenuChoice, New-MenuItem, Move-MenuSelection, Write-CursorMenuItems, Invoke-CursorMenu
