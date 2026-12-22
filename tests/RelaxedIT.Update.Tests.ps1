@@ -345,11 +345,12 @@ Describe "self first update (update RelaxedIT.Update first, then the new version
         $env:RELAXEDIT_UPDATE_HANDOVER = $null
     }
 
-    It "module list starts with core + RelaxedIT.Update and contains RelaxedIT.Search" {
+    It "module list starts with core + RelaxedIT.Update and contains RelaxedIT.Search + ConsoleMenu" {
         $list = & (Get-Module RelaxedIT.Update) { $script:RelaxedITModules }
         $list[0] | Should -Be "RelaxedIT"
         $list[1] | Should -Be "RelaxedIT.Update"
         $list | Should -Contain "RelaxedIT.Search"
+        $list | Should -Contain "RelaxedIT.ConsoleMenu"
         $list | Should -Contain "RelaxedIT.3rdParty"
     }
 
@@ -396,6 +397,7 @@ Describe "without pwsh 7 (Windows PowerShell 5.1 fallback)" {
         Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.3rdParty/RelaxedIT.3rdParty.psd1") | Should -BeTrue
         Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.Update/RelaxedIT.Update.psd1") | Should -BeTrue
         Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.Search/RelaxedIT.Search.psd1") | Should -BeTrue
+        Test-RelaxedITManifestDesktop -Path (Join-Path $repo "src/RelaxedIT.ConsoleMenu/RelaxedIT.ConsoleMenu.psd1") | Should -BeTrue
         Test-RelaxedITManifestDesktop -Path (Join-Path $script:tmp "missing.psd1") | Should -BeFalse
     }
 

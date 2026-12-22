@@ -7,7 +7,7 @@ $script:RelaxedITRoot = if ($env:ProgramData) { Join-Path $env:ProgramData "Rela
 # order matters: core + RelaxedIT.Update first ("self first"), then the rest. When a newer RelaxedIT.Update was installed,
 # RelaxedIT.Update.All hands the rest over to that new version (its module list, its fixes), see Invoke-RelaxedITUpdateHandover
 $script:RelaxedITSelfModules = @("RelaxedIT", "RelaxedIT.Update")
-$script:RelaxedITModules = @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Search")
+$script:RelaxedITModules = @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.Tools", "RelaxedIT.AzLog", "RelaxedIT.3rdParty", "RelaxedIT.EnergySaver", "RelaxedIT.Search", "RelaxedIT.ConsoleMenu")
 $script:RelaxedITTaskName = "RelaxedIT Update Task"
 $script:RelaxedITTaskPath = "\RelaxedIT\"
 # bump when the task definition changes: self heal re-registers a task with an older tag
@@ -1473,7 +1473,7 @@ function Test-RelaxedITInstallation
     $choco = Get-RelaxedITChocoPath
     Add-Check "chocolatey" ([bool]$choco) "$choco"
 
-    foreach ($m in @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.3rdParty", "RelaxedIT.AzLog", "RelaxedIT.Tools", "RelaxedIT.EnergySaver", "RelaxedIT.Search"))
+    foreach ($m in @("RelaxedIT", "RelaxedIT.Update", "RelaxedIT.3rdParty", "RelaxedIT.AzLog", "RelaxedIT.Tools", "RelaxedIT.EnergySaver", "RelaxedIT.Search", "RelaxedIT.ConsoleMenu"))
     {
         # file system view of both machine wide roots: Get-Module -ListAvailable in Windows PowerShell 5.1 (install.ps1)
         # does not see Program Files\PowerShell\Modules, where the pwsh self update installs

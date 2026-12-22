@@ -20,6 +20,7 @@ when input is redirected, `NO_COLOR` is set or ReadKey does not work, the menu s
 - no input at all (task, empty pipeline, `-NonInteractive`): error instead of an endless loop in the caller
 - Esc returns `z`; other value with `-escapeKey` when an item uses the hotkey z for something else
 - removed the adapter for `Set-ColorText`, RelaxedIT never had this function
+- part of the self update and the smoke test, so it comes to every client
 
 ### Added: watchdog task, the second leg of the self update (2026-12-21)
 
