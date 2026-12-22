@@ -32,6 +32,8 @@ $script:SemanticColors = @{
 $script:NoColor = [bool]$env:NO_COLOR -or [Console]::IsOutputRedirected
 $script:SetColorTextCmd = Get-Command Set-ColorText -ErrorAction SilentlyContinue
 
+$script:InputRedirected=[Console]::IsInputRedirected
+$script:ReadKey={[Console]::ReadKey($true)}
 function Get-SemanticColor([string]$name) {
     if ($script:SemanticColors.ContainsKey($name)) { return $script:SemanticColors[$name] }
     return 'White'
@@ -139,7 +141,7 @@ function Write-CursorMenuItems($items, [int]$selected) {
 # interaktive Konsole da ist (umgeleitet, NO_COLOR, ReadKey geht nicht).
 function Invoke-CursorMenu([string]$name, $items) {
     $items = @($items)
-    if ($script:NoColor -or [Console]::IsInputRedirected) {
+    if ($script:NoColor -or $script:InputRedirected) {
         foreach ($item in $items) { Write-MenuItem $item.Key $item.Label $item.Suffix $item.KeyColor $item.LabelColor $item.SuffixColor }
         Write-Host ''
         return (Read-MenuChoice)
@@ -157,7 +159,7 @@ function Invoke-CursorMenu([string]$name, $items) {
                 try { [Console]::SetCursorPosition(0, $startRow) } catch { $startRow = $null }
             }
             Write-CursorMenuItems $items $selected
-            $key = [Console]::ReadKey($true)
+            $key = & $script:ReadKey
             switch ($key.Key) {
                 'UpArrow'   { $selected = Move-MenuSelection $selected $items.Count -1 }
                 'DownArrow' { $selected = Move-MenuSelection $selected $items.Count 1 }
