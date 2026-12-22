@@ -10,6 +10,18 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Added: RelaxedIT.ConsoleMenu, cursor menu for the console (2026-12-22)
+
+New module `RelaxedIT.ConsoleMenu`: arrow keys or j/k, Enter, Esc, hotkeys, semantic colors. Fallback to text input
+when input is redirected, `NO_COLOR` is set or ReadKey does not work, the menu says why. Works in PowerShell 5.1 and 7.
+
+- at the bottom of the window the menu is redrawn in place, long lines are cut to the window width
+- item hotkeys win over j/k, unknown keys do nothing, unknown text input asks again
+- no input at all (task, empty pipeline, `-NonInteractive`): error instead of an endless loop in the caller
+- Esc returns `z`; other value with `-escapeKey` when an item uses the hotkey z for something else
+- removed the adapter for `Set-ColorText`, RelaxedIT never had this function
+- part of the self update and the smoke test, so it comes to every client
+
 ### Added: watchdog task, the second leg of the self update (2026-12-21)
 
 Lesson learned from the old Dell: whoever updates the updater must not depend on what it updates. bootstrap v4 needed

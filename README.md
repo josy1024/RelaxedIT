@@ -46,6 +46,19 @@ Get-Help Search-RelaxedCsv -Full
 Agent runs: `$env:RelaxedIT_NoSave=1` (or Claude Code, it sets `CLAUDECODE=1`) writes nothing to the context store.
 More: [src/RelaxedIT.Search/README.md](src/RelaxedIT.Search/README.md), examples with real output: [docs/RelaxedIT.Search-Beispiele.md](docs/RelaxedIT.Search-Beispiele.md).
 
+## RelaxedIT.ConsoleMenu (cursor menu for scripts)
+
+Part of the self update, so it is on every client. PowerShell 5.1 and 7, needs no other module.
+
+```powershell
+$choice = Invoke-CursorMenu 'Main' @(
+    (New-MenuItem '1' 'Install updates' ' (3)' 'Action' 'Text' 'Action')
+    (New-MenuItem 'q' 'Quit')
+)
+```
+
+Returns the key of the item, Esc returns `z` (other value: `-escapeKey`). Without any input (task, `-NonInteractive`) it throws.
+
 ## Telemetry (on by default, opt-out)
 
 From v0.1.6 on, telemetry is ON unless you switch it off. Also on existing clients after their self update,
