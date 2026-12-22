@@ -8,7 +8,7 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 [README.md](README.md)
 
-## [Unreleased]
+## [0.0.95] - 2026-12-22
 
 ### Added: RelaxedIT.ConsoleMenu, cursor menu for the console (2026-12-22)
 
