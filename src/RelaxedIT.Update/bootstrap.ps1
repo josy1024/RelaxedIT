@@ -1,4 +1,4 @@
-# BootstrapVersion: 5
+# BootstrapVersion: 6
 <#
 .SYNOPSIS
     RelaxedIT bootstrap - the scheduled task runs THIS file, never a module directly.
@@ -58,6 +58,26 @@ function Get-PwshPath
     return $null
 }
 
+function Get-WingetPath
+{
+    # winget.exe also for SYSTEM: it is only on the PATH of normal users (per user alias), so look into the newest
+    # DesktopAppInstaller folder as well. Same idea as Get-RelaxedITWingetPath in RelaxedIT.3rdParty.
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    if (-not $env:ProgramFiles) { return $null }
+    $best = $null; $bestVersion = $null
+    foreach ($d in @(Get-ChildItem -Path (Join-Path $env:ProgramFiles "WindowsApps") -Directory -Filter "Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe" -ErrorAction SilentlyContinue))
+    {
+        $exe = Join-Path $d.FullName "winget.exe"
+        $v = $null
+        if ([version]::TryParse(($d.Name -split "_")[1], [ref]$v) -and (Test-Path -Path $exe) -and ($null -eq $bestVersion -or $v -gt $bestVersion))
+        {
+            $best = $exe; $bestVersion = $v
+        }
+    }
+    return $best
+}
+
 function Repair-Pwsh
 {
     $choco = Join-Path $env:ProgramData "chocolatey\bin\choco.exe"
@@ -72,11 +92,20 @@ function Repair-Pwsh
     }
     if (-not (Get-PwshPath))
     {
-        $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+        $winget = Get-WingetPath
         if ($winget)
         {
-            Write-BootstrapLog "[REPAIR] pwsh missing -> winget install Microsoft.PowerShell"
-            & $winget.Source install --id Microsoft.PowerShell --exact --silent --scope machine --accept-source-agreements --accept-package-agreements | Out-Null
+            Write-BootstrapLog "[REPAIR] pwsh missing -> winget install Microsoft.PowerShell ($winget)"
+            try
+            {
+                $out = @(& $winget install --id Microsoft.PowerShell --exact --silent --scope machine --accept-source-agreements --accept-package-agreements 2>&1)
+                Write-BootstrapLog "[REPAIR] winget rc $LASTEXITCODE : $((@($out | Select-Object -Last 3)) -join ' | ')"
+            }
+            catch { Write-BootstrapLog "[WRN] winget could not start: $($_.Exception.Message)" }
+        }
+        else
+        {
+            Write-BootstrapLog "[REPAIR] winget not found, skipped"
         }
     }
     return (Get-PwshPath)
