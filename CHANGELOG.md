@@ -8,6 +8,14 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 [README.md](README.md)
 
+## [Unreleased]
+
+### Fixed: winget fallback for pwsh 7 also works in the SYSTEM task (2026-12-23)
+
+- `bootstrap.ps1` (v6) and `Install-RelaxedITPwsh` looked for winget only on the PATH. SYSTEM does not have it there,
+  so the winget step was silently skipped. Now they also look into the newest DesktopAppInstaller folder.
+- winget exit code and last lines are in the log, also when winget is missing or cannot start
+
 ## [0.1.14] - 2026-12-22
 
 ### Added: RelaxedIT.ConsoleMenu, cursor menu for the console (2026-12-22)
