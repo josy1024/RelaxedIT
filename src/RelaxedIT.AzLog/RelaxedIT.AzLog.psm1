@@ -1,72 +1,81 @@
 ﻿$script:RelaxedITRoot = if ($env:ProgramData) { Join-Path $env:ProgramData "RelaxedIT" } else { Join-Path ([System.IO.Path]::GetTempPath()) "RelaxedIT" }
-$script:AzLogPackageRoot = Join-Path $script:RelaxedITRoot "packages"
 $script:AzLogConfig = Join-Path $script:RelaxedITRoot "azlog.json"
 # Azure Table: one string property may hold at most 64 KB (32 K UTF-16 chars)
 $script:AzLogMaxChars = 30000
 
-function Import-RelaxedITAzLogAssembly
+function New-RelaxedITAzLogError
 {
     <#
     .SYNOPSIS
-        Loads Azure.Data.Tables from C:\ProgramData\RelaxedIT\packages. Only loads, never installs:
-        installing (network, choco, admin rights) is the job of Install-RelaxedITAzLogPackage / the resources step.
+        Exception with a cause number in Data["RelaxedITCause"]: 10 = config incomplete, 30 = sending failed.
+        RelaxedIT.Update can turn it into an error code, for everybody else it is a normal exception.
     #>
-    [CmdletBinding()]
+    param ([int]$Cause, [string]$Message)
+    $e = New-Object System.InvalidOperationException($Message)
+    $e.Data["RelaxedITCause"] = $Cause
+    return $e
+}
+
+function Get-RelaxedITAzLogKeySignature
+{
+    <#
+    .SYNOPSIS
+        "SharedKeyLite" Authorization header for the Table service (only for clients that still have an accountKey).
+        https://learn.microsoft.com/rest/api/storageservices/authorize-with-shared-key
+    #>
     param (
-        [string]$PackageRoot = $script:AzLogPackageRoot,
-        [switch]$Quiet
+        [Parameter(Mandatory = $true)][string]$StorageAccountName,
+        [Parameter(Mandatory = $true)][string]$AccountKey,
+        [Parameter(Mandatory = $true)][string]$Date,
+        [Parameter(Mandatory = $true)][uri]$Uri
     )
-
-    if (-not (Test-Path -Path $PackageRoot))
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256
+    try
     {
-        if (-not $Quiet)
-        {
-            Write-RelaxedIT -logtext "[WRN] RelaxedIT.AzLog: package folder ""$PackageRoot"" missing. Run Install-RelaxedITAzLogPackage (as admin)." -ForegroundColor Yellow
-        }
-        return $false
+        $hmac.Key = [Convert]::FromBase64String($AccountKey)
+        $text = "$Date`n/$StorageAccountName$($Uri.AbsolutePath)"
+        $signature = [Convert]::ToBase64String($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))
     }
+    finally { $hmac.Dispose() }
+    return "SharedKeyLite ${StorageAccountName}:$signature"
+}
 
-    if ([System.Type]::GetType("Azure.Data.Tables.TableClient, Azure.Data.Tables") -ne $null)
-    {
-        return $true
-    }
-
-    # In PowerShell 7 / .NET 8, load dependencies in order prior to primary assembly
-    $dependencyDlls = @(
-        "System.Memory.Data\lib\net8.0\System.Memory.Data.dll",
-        "System.ClientModel\lib\net8.0\System.ClientModel.dll",
-        "Azure.Core\lib\net8.0\Azure.Core.dll",
-        "Azure.Data.Tables\lib\net8.0\Azure.Data.Tables.dll"
+function Send-RelaxedITAzLogEntity
+{
+    <#
+    .SYNOPSIS
+        Insert or merge of one row in an Azure Table, plain REST call. Returns the HTTP status (204 = ok), throws on errors.
+    .DESCRIPTION
+        No Azure.Data.Tables.dll on purpose. The DLL (and 20+ dependencies via nuget) had to match the .NET version of
+        pwsh: the current one does not run in pwsh 7.4/7.5. One HTTPS request needs nothing installed.
+        The SAS needs "add" + "update" (see Add-RelaxedITAzLogToken).
+    #>
+    param (
+        [Parameter(Mandatory = $true)][string]$StorageAccountName,
+        [Parameter(Mandatory = $true)][string]$TableName,
+        [Parameter(Mandatory = $true)][hashtable]$Entity,
+        [string]$SasToken,
+        [string]$AccountKey,
+        [string]$Endpoint = "https://$StorageAccountName.table.core.windows.net",
+        [int]$TimeoutSec = 30
     )
-
-    foreach ($relPath in $dependencyDlls)
+    $keys = foreach ($k in @("PartitionKey", "RowKey")) { [uri]::EscapeDataString(([string]$Entity[$k]).Replace("'", "''")) }
+    $uri = "$Endpoint/$TableName(PartitionKey='$($keys[0])',RowKey='$($keys[1])')"
+    $date = [datetime]::UtcNow.ToString("R", [Globalization.CultureInfo]::InvariantCulture)
+    $headers = @{ "x-ms-date" = $date; "x-ms-version" = "2019-02-02"; Accept = "application/json;odata=nometadata" }
+    if ($AccountKey)
     {
-        $fullPath = Join-Path $PackageRoot $relPath
-        if (Test-Path -Path $fullPath)
-        {
-            Add-Type -Path $fullPath -ErrorAction SilentlyContinue
-        }
+        $headers["Authorization"] = Get-RelaxedITAzLogKeySignature -StorageAccountName $StorageAccountName -AccountKey $AccountKey -Date $date -Uri $uri
     }
-
-    # Explicitly check primary assembly requested path
-    $primaryPath = Join-Path $PackageRoot "Azure.Data.Tables\lib\net8.0\Azure.Data.Tables.dll"
-    if (Test-Path -Path $primaryPath)
+    else
     {
-        Add-Type -Path $primaryPath -ErrorAction SilentlyContinue
+        $uri += "?" + $SasToken.TrimStart("?")
     }
-
-    # Fallback scan for net8.0 assemblies if relocated
-    if ([System.Type]::GetType("Azure.Data.Tables.TableClient, Azure.Data.Tables") -eq $null -and (Test-Path -Path $PackageRoot))
-    {
-        $net8Dlls = Get-ChildItem -Path $PackageRoot -Filter "*.dll" -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match 'net8\.0' }
-        foreach ($dll in $net8Dlls)
-        {
-            try { [System.Reflection.Assembly]::LoadFrom($dll.FullName) | Out-Null } catch {}
-        }
-    }
-
-    return ([System.Type]::GetType("Azure.Data.Tables.TableClient, Azure.Data.Tables") -ne $null)
+    # bytes, not a string: umlauts must arrive as UTF-8
+    $body = [Text.Encoding]::UTF8.GetBytes(($Entity | ConvertTo-Json -Compress))
+    $response = Invoke-WebRequest -Uri $uri -Method Merge -Headers $headers -Body $body -ContentType "application/json" `
+        -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
+    return [int]$response.StatusCode
 }
 
 function Limit-RelaxedITAzLogText
@@ -80,11 +89,13 @@ function Limit-RelaxedITAzLogText
     return $Text.Substring(0, $Max - 20) + " ...[cut " + $Text.Length + "]"
 }
 
-# Pre-load assembly when module is loaded (quiet: no install, no warning for normal users)
-$null = Import-RelaxedITAzLogAssembly -Quiet
-
 function Send-RelaxedITAzLogPing
 {
+    <#
+    .SYNOPSIS
+        Writes the row of this computer to the Azure Table. Throws when it did not get there, so the task step
+        "report azlog" is an error and not "ok". No token configured = Azure log not used on this client, only a [WRN].
+    #>
     [CmdletBinding()]
     param (
         [int]$interval = 300,
@@ -106,7 +117,7 @@ function Send-RelaxedITAzLogPing
         {
             $base = $PSScriptRoot
         }
-        Test-AndCreatePath -Path (Get-BasePath -Path $config)
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $config) -Force
         Copy-Item -Path (Join-Path $base "azlog.json") -Destination $config
         Write-RelaxedIT "[Initial]: copy default config: ""$config"""
     }
@@ -161,19 +172,12 @@ function Send-RelaxedITAzLogPing
     if (-not $storageAccountName)
     {
         Write-RelaxedIT -logtext "[ERR] RelaxedIT.AzLog.Run: Missing storage account name in config: $config" -ForegroundColor Red
-        return
+        throw (New-RelaxedITAzLogError -Cause 10 -Message "Azure log: storage account name missing in ""$config""")
     }
 
     if ($hasKey)
     {
         Write-RelaxedIT -logtext "[WRN] RelaxedIT.AzLog: storage account KEY on this client = full access to every table of ""$storageAccountName"". Switch to a table SAS (RelaxedIT.AzLog.AddToken) and remove accountKey from ""$config""." -ForegroundColor Yellow
-    }
-
-    # Ensure Azure.Data.Tables assembly is loaded
-    if (-not (Import-RelaxedITAzLogAssembly))
-    {
-        Write-RelaxedIT -logtext "[ERR] RelaxedIT.AzLog.Run: Azure.Data.Tables.dll could not be loaded from ""$($script:AzLogPackageRoot)"". Run Install-RelaxedITAzLogPackage." -ForegroundColor Red
-        return
     }
 
     # Collect OS & Hardware inventory using PowerShell 7 compatible CIM cmdlets
@@ -231,110 +235,44 @@ function Send-RelaxedITAzLogPing
         Write-RelaxedIT -logtext ($_ | Format-List * -Force | Out-String) -ForegroundColor Red
     }
 
-    # Initialize Azure Table Client
+    $entity = @{
+        PartitionKey       = "ping"
+        RowKey             = $env:COMPUTERNAME
+        ServerName         = $env:COMPUTERNAME
+        action             = $action
+        displayVersion     = $displayVersion
+        productName        = $productName
+        currentBuildNumber = $currentBuildNumber
+        biosVersion        = $biosVersion
+        manufacturer       = $manufacturer
+        model              = $model
+        ramGB              = $ramGB
+        cpu                = ($cpu_info | ConvertTo-Json -Compress)
+        version            = $relaxedver
+        pendingdrivers     = $pendingdrivers
+        SoftwareOutdated   = $outdated
+        PingTimeUTC        = (Get-LogDateFileString)
+    }
+    foreach ($d in $Details.GetEnumerator())
+    {
+        if ($entity.ContainsKey($d.Key)) { continue }
+        $entity[$d.Key] = if ($d.Value -is [string]) { Limit-RelaxedITAzLogText -Text $d.Value } else { $d.Value }
+    }
+    # merge: a column that is not sent keeps its old value in the table
+    foreach ($k in @($entity.Keys)) { if ($null -eq $entity[$k]) { $entity.Remove($k) } }
+
+    $auth = if ($hasKey) { @{ AccountKey = $currentKey } } else { @{ SasToken = $currentSas } }
     try
     {
-        $tableClient = $null
-
-        if ($hasKey)
-        {
-            # SharedKeyCredential (Account Name + Account Key)
-            $endpoint = [Uri]"https://$storageAccountName.table.core.windows.net"
-            $credentials = [Azure.Data.Tables.TableSharedKeyCredential]::new($storageAccountName, $currentKey)
-            $tableClient = [Azure.Data.Tables.TableClient]::new($endpoint, $tableName, $credentials)
-        }
-        elseif ($hasSas)
-        {
-            # SAS Credential
-            $cleanSas = $currentSas.TrimStart('?')
-            $tableUri = [Uri]"https://$storageAccountName.table.core.windows.net/$tableName"
-            $credentials = [Azure.AzureSasCredential]::new($cleanSas)
-            $tableClient = [Azure.Data.Tables.TableClient]::new($tableUri, $credentials)
-        }
-
-        if (-not $tableClient)
-        {
-            throw "Failed to initialize Azure.Data.Tables.TableClient."
-        }
-
-        # Automatically create table if it does not exist
-        try
-        {
-            $null = $tableClient.CreateTableIfNotExists()
-        }
-        catch
-        {
-            # SAS tokens without table management permissions may throw; continue to entity upsert
-            Write-RelaxedIT -logtext "[DBG] RelaxedIT.AzLog.Run: CreateTableIfNotExists notice: $($_.Exception.Message)"
-        }
-
-        # Build TableEntity using PowerShell 7 hashtable
-        $partitionKey = "ping"
-        $rowKey = $env:COMPUTERNAME
-
-        $entityData = @{
-            PartitionKey       = $partitionKey
-            RowKey             = $rowKey
-            ServerName         = $env:COMPUTERNAME
-            action             = $action
-            displayVersion     = $displayVersion
-            productName        = $productName
-            currentBuildNumber = $currentBuildNumber
-            biosVersion        = $biosVersion
-            manufacturer       = $manufacturer
-            model              = $model
-            ramGB              = $ramGB
-            cpu                = ($cpu_info | ConvertTo-Json -Compress)
-            version            = $relaxedver
-            pendingdrivers     = $pendingdrivers
-            SoftwareOutdated   = $outdated
-            PingTimeUTC        = (Get-LogDateFileString)
-            Timestamp          = [DateTimeOffset]::UtcNow
-        }
-
-        foreach ($d in $Details.GetEnumerator())
-        {
-            if ($null -ne $d.Value -and -not $entityData.ContainsKey($d.Key))
-            {
-                $val = $d.Value
-                if ($val -is [string]) { $val = Limit-RelaxedITAzLogText -Text $val }
-                $entityData[$d.Key] = $val
-            }
-        }
-
-        $cleanEntityData = @{}
-        foreach ($entry in $entityData.GetEnumerator())
-        {
-            if ($null -ne $entry.Value)
-            {
-                $cleanEntityData[$entry.Key] = $entry.Value
-            }
-        }
-
-        $entity = [Azure.Data.Tables.TableEntity]::new($cleanEntityData)
-
-        # Upsert entity (Insert or Merge in a single atomic call)
-        Write-RelaxedIT -logtext "Upsert: [Azure.Data.Tables] ""$model"" $action " -NoNewline
-
-        $response = $tableClient.UpsertEntity($entity, [Azure.Data.Tables.TableUpdateMode]::Merge)
-        $etag = $response.Headers.ETag
-
-        if ($response.Status -in 200, 201, 204)
-        {
-            Write-RelaxedIT -logtext "OK (Status: $($response.Status); ETag: $etag)" -noWriteDate -ForegroundColor Green
-        }
-        else
-        {
-            Write-RelaxedIT -logtext "[ERR] Status: $($response.Status) | ETag: $etag" -noWriteDate -ForegroundColor Red
-        }
-
-        Write-RelaxedIT -LogText ($entity | Out-String) -ForegroundColor Yellow
-        return $response
+        $status = Send-RelaxedITAzLogEntity -StorageAccountName $storageAccountName -TableName $tableName -Entity $entity @auth
+        Write-RelaxedIT -logtext "Azure log: ""$model"" $action OK (status $status)" -ForegroundColor Green
     }
     catch
     {
-        Write-RelaxedIT -logtext ("#(" + ($MyInvocation.ScriptName.Split("\")[-1]) + ") """ + $MyInvocation.MyCommand.Name + """: " + $MyInvocation.PSCommandPath + ": " + $_.Exception.Message + $_.Exception.ItemName) -ForegroundColor Red
-        Write-RelaxedIT -logtext ($_ | Format-List * -Force | Out-String) -ForegroundColor Red
+        # only the message: the full error record holds the request url, and that one ends with the SAS token
+        $reason = "$($_.Exception.Message) $($_.ErrorDetails.Message)".Trim() -replace 'sig=[^&\s"]+', 'sig=***' -replace '\s+', ' '
+        Write-RelaxedIT -logtext "[ERR] Azure log: ""$storageAccountName"" table ""$tableName"": $reason" -ForegroundColor Red
+        throw (New-RelaxedITAzLogError -Cause 30 -Message "Azure log: sending failed: $reason")
     }
 }
 
@@ -354,36 +292,13 @@ function Protect-RelaxedITAzLogConfig
 
 function Install-RelaxedITAzLogPackage
 {
+    <#
+    .SYNOPSIS
+        Does nothing any more, the Azure log needs no packages. Kept because an older RelaxedIT.Update still calls it.
+    #>
     [CmdletBinding()]
-    param (
-        [string]$PackageDestination = $script:AzLogPackageRoot
-    )
-
-    try
-    {
-        if (-not (Test-Path -Path $PackageDestination)) { New-Item -ItemType Directory -Path $PackageDestination -Force -ErrorAction Stop | Out-Null }
-    }
-    catch
-    {
-        Write-RelaxedIT -logtext "[ERR] Install-RelaxedITAzLogPackage: cannot create ""$PackageDestination"" (run as admin): $($_.Exception.Message)" -ForegroundColor Red
-        return
-    }
-
-    if (Get-Command choco -ErrorAction SilentlyContinue)
-    {
-        choco upgrade nuget.commandline -y
-    }
-
-    if (Get-Command nuget -ErrorAction SilentlyContinue)
-    {
-        nuget install Azure.Data.Tables -OutputDirectory $PackageDestination -ExcludeVersion -Framework net8.0
-    }
-    else
-    {
-        Write-RelaxedIT -logtext "[WRN] nuget command not found. Ensure nuget.commandline is installed." -ForegroundColor Yellow
-    }
-
-    $null = Import-RelaxedITAzLogAssembly -PackageRoot $PackageDestination
+    param ([string]$PackageDestination)
+    Write-RelaxedIT -logtext "[INF] Azure log: no packages needed any more, nothing to install"
 }
 
 function Add-RelaxedITAzLogToken
@@ -409,7 +324,7 @@ function Add-RelaxedITAzLogToken
         {
             $base = $PSScriptRoot
         }
-        Test-AndCreatePath -Path (Get-BasePath -Path $config)
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $config) -Force
         Copy-Item -Path (Join-Path $base "azlog.json") -Destination $config
         Write-RelaxedIT "[Initial]: copy default config: '$config'"
     }
@@ -487,4 +402,4 @@ Set-Alias -Name 'RelaxedIT.AzLog.AddToken' -Value 'Add-RelaxedITAzLogToken'
 Set-Alias -Name 'RelaxedIT.AzLog.InstalRequiredPackages' -Value 'Install-RelaxedITAzLogPackage'
 Set-Alias -Name 'RelaxedIT.AzLog.InstallRequiredPackages' -Value 'Install-RelaxedITAzLogPackage'
 
-Export-ModuleMember -Function 'Send-RelaxedITAzLogPing', 'Add-RelaxedITAzLogToken', 'Install-RelaxedITAzLogPackage', 'Import-RelaxedITAzLogAssembly', 'Limit-RelaxedITAzLogText', 'Protect-RelaxedITAzLogConfig' -Alias 'RelaxedIT.AzLog.Run.Ping', 'RelaxedIT.AzLog.AddToken', 'RelaxedIT.AzLog.InstalRequiredPackages', 'RelaxedIT.AzLog.InstallRequiredPackages'
+Export-ModuleMember -Function 'Send-RelaxedITAzLogPing', 'Send-RelaxedITAzLogEntity', 'Get-RelaxedITAzLogKeySignature', 'New-RelaxedITAzLogError', 'Add-RelaxedITAzLogToken', 'Install-RelaxedITAzLogPackage', 'Limit-RelaxedITAzLogText', 'Protect-RelaxedITAzLogConfig' -Alias 'RelaxedIT.AzLog.Run.Ping', 'RelaxedIT.AzLog.AddToken', 'RelaxedIT.AzLog.InstalRequiredPackages', 'RelaxedIT.AzLog.InstallRequiredPackages'
