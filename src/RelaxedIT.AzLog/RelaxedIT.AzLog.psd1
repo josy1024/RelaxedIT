@@ -71,10 +71,12 @@ RequiredModules = @('RelaxedIT')
 
 # Functions to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no functions to export.
 FunctionsToExport = 'Add-RelaxedITAzLogToken', 
-               'Import-RelaxedITAzLogAssembly', 
+               'Get-RelaxedITAzLogKeySignature', 
                'Install-RelaxedITAzLogPackage', 
                'Limit-RelaxedITAzLogText', 
+               'New-RelaxedITAzLogError', 
                'Protect-RelaxedITAzLogConfig', 
+               'Send-RelaxedITAzLogEntity', 
                'Send-RelaxedITAzLogPing'
 
 # Cmdlets to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no cmdlets to export.
