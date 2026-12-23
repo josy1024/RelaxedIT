@@ -71,6 +71,10 @@ What goes out, one small message after each due 3rd party patch run (every 8 h):
 * patch counters (outdated / ok / busy / failed / engines)
 * once after a self update: did it work (`selfUpdateOk` / `selfUpdateFailed`)
 
+And when a step of the task is broken, also from the hourly runs: one message with an error code per broken step
+(`errSelfUpdate: 110`), the same error at most once in 24 h. Numbers only, no error texts.
+Codes: [docs/step-error-codes.md](docs/step-error-codes.md).
+
 No computer name, no user name, no app list. The worker stores no IP, only country + region.
 Exact payload: `Get-RelaxedITTelemetryPayload`. It only helps to plan releases and to see when clients get stuck
 (how many installs, which versions, does patching and self update work).
@@ -109,7 +113,8 @@ Test-RelaxedITTelemetry -Url "http://localhost:8787/v1/event"      # local worke
 What sends what:
 
 * `RelaxedIT.Update.Task`: after each due patch run one `run` event (`Done`, `DoneWithErrors`, `Error`), unless switched off.
-  Skipped runs (not due, other run active) send nothing.
+  Skipped runs (not due) send no patch numbers.
+* `RelaxedIT.Update.Task`, end of every run: step errors as app `relaxedit-update`, only when something is broken or fixed again.
 * `RelaxedIT.Update.All` (self update of the modules) sends **no** event of its own. It notes ok/failed in
   `C:\ProgramData\RelaxedIT\selfupdate.json`, the next `run` event takes it along (counter `selfUpdateOk` /
   `selfUpdateFailed`) and deletes the file. The new version shows up with that same event (`appVersion`).

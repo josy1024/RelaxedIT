@@ -284,18 +284,51 @@ function Set-RelaxedITClientConfig
     Write-RelaxedIT -logtext "[INF] client config written: ""$Path"" ring=$($current["ring"]) telemetry=$($current["telemetry"])"
 }
 
+function New-RelaxedITStepError
+{
+    <#
+    .SYNOPSIS
+        Exception for a failed step with a cause (1-98). Error code = code of the step + cause, see docs/step-error-codes.md.
+        Use it as: throw (New-RelaxedITStepError -Cause 10 -Message "...")
+    #>
+    param (
+        [Parameter(Mandatory = $true)][ValidateRange(1, 98)][int]$Cause,
+        [Parameter(Mandatory = $true)][string]$Message
+    )
+    $e = New-Object System.InvalidOperationException($Message)
+    $e.Data["RelaxedITCause"] = $Cause
+    return $e
+}
+
+function Assert-RelaxedITChildExitCode
+{
+    <#
+    .SYNOPSIS
+        Throws when a child process of a step failed: cause 10 = killed after the timeout, 20 = any other exit code.
+    #>
+    param ([string]$Name, [int]$ExitCode)
+    if ($ExitCode -eq 0) { return }
+    if ($ExitCode -eq -1) { throw (New-RelaxedITStepError -Cause 10 -Message "$Name hit the timeout and was killed") }
+    throw (New-RelaxedITStepError -Cause 20 -Message "$Name failed, exit code $ExitCode")
+}
+
 function Invoke-RelaxedITStep
 {
     <#
     .SYNOPSIS
         Runs one step in its own try/catch so a broken step never stops the next one.
+        A step is "ok" only when it did not throw: a step that notices a problem has to throw.
     #>
     param (
         [string]$Name,
         [scriptblock]$Script,
         # passed to the script block, e.g. the task context of RelaxedIT.Update.Task
-        [object[]]$ArgumentList = @()
+        [object[]]$ArgumentList = @(),
+        # telemetry name (counter "err<Key>") and code of the step (100, 200, ...). Empty = not reported (installer steps)
+        [string]$Key,
+        [int]$Code = 0
     )
+    $errCode = 0
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $status = "ok"
     $errText = $null
@@ -310,16 +343,25 @@ function Invoke-RelaxedITStep
         $script:RelaxedITStepErrors++
         $status = "error"
         $errText = "" + $_.Exception.Message
-        Write-RelaxedIT -logtext "[ERR] step ""$Name"": $($_.Exception.Message)" -ForegroundColor Red
+        if ($Code -gt 0)
+        {
+            # 99 = unexpected error, nobody gave it a cause
+            $cause = $_.Exception.Data["RelaxedITCause"]
+            $errCode = $Code + $(if ($cause) { [int]$cause } else { 99 })
+        }
+        Write-RelaxedIT -logtext "[ERR] step ""$Name""$(if ($errCode) { " (code $errCode)" }): $($_.Exception.Message)" -ForegroundColor Red
         Write-RelaxedIT -logtext ("" + $_.ScriptStackTrace) -ForegroundColor Red
     }
     finally
     {
         # inside a task run: every step lands in run.json
-        Add-RelaxedITRunStep -Name $Name -Status $status -Seconds $watch.Elapsed.TotalSeconds -ErrorText $errText
+        Add-RelaxedITRunStep -Name $Name -Status $status -Seconds $watch.Elapsed.TotalSeconds -ErrorText $errText -Code $errCode
+        if ($Key) { $script:RelaxedITStepCodes[$Key] = $errCode }
     }
 }
 $script:RelaxedITStepErrors = 0
+# step key -> error code of this run (0 = ok), only steps that really ran. Reset by RelaxedIT.Update.Task
+$script:RelaxedITStepCodes = @{}
 
 function Invoke-RelaxedITChildProcess
 {
@@ -742,6 +784,7 @@ Function Update-RelaxedITModuleAndRemoveOld
     $allOk = $true
     foreach ($ModuleName in $ModuleNames)
     {
+        $cause = 10
         try
         {
             $candidates = @(Find-Module -Name $ModuleName -AllVersions -Repository PSGallery -ErrorAction Stop)
@@ -769,6 +812,7 @@ Function Update-RelaxedITModuleAndRemoveOld
             {
                 $from = if ($current) { $current.Version } else { "none" }
                 Write-RelaxedIT -logtext "[Updating] ""$ModuleName"" $from -> $($target.Version) (ring $Ring)"
+                $cause = 20
                 Install-Module -Name $ModuleName -RequiredVersion $target.Version.ToString() -Scope $Scope -Force -AllowClobber -ErrorAction Stop
 
                 $imports = Test-RelaxedITModuleImport -Name $ModuleName -Version $target.Version.ToString()
@@ -781,6 +825,7 @@ Function Update-RelaxedITModuleAndRemoveOld
                     Write-RelaxedIT -logtext "[ERR] ""$ModuleName"" $($target.Version) does not import -> rollback to $from, version marked bad (badversions.json)" -ForegroundColor Red
                     Uninstall-Module -Name $ModuleName -RequiredVersion $target.Version.ToString() -Force -ErrorAction SilentlyContinue
                     Add-RelaxedITBadModuleVersion -Name $ModuleName -Version $target.Version.ToString()
+                    $script:RelaxedITSelfUpdateCause = 30
                     $allOk = $false
                     continue
                 }
@@ -791,6 +836,8 @@ Function Update-RelaxedITModuleAndRemoveOld
         catch
         {
             Write-RelaxedIT -logtext "[ERR] update of ""$ModuleName"" failed: $($_.Exception.Message)" -ForegroundColor Red
+            # several modules failed: the most serious cause wins
+            $script:RelaxedITSelfUpdateCause = [math]::Max($script:RelaxedITSelfUpdateCause, $cause)
             $allOk = $false
         }
     }
@@ -862,6 +909,21 @@ function Invoke-RelaxedITSelfFirstUpdate
     return ([bool]$selfOk -and [bool]$restOk)
 }
 
+function Invoke-RelaxedITSelfUpdateStep
+{
+    <#
+    .SYNOPSIS
+        Step "self update": RelaxedIT.Update.All, throws with the cause when it reports an error.
+    #>
+    param ([int]$MaxHours = 0)
+    $ok = @(RelaxedIT.Update.All -MaxHours $MaxHours) | Select-Object -Last 1
+    if ($ok) { return }
+    $cause = [int]$script:RelaxedITSelfUpdateCause
+    $text = switch ($cause) { 10 { "PowerShell Gallery not reachable" } 20 { "installing a module failed" } 30 { "new version does not import, rolled back" } 40 { "no admin rights" } default { "failed" } }
+    if ($cause -le 0) { throw "self update $text (see log)" }
+    throw (New-RelaxedITStepError -Cause $cause -Message "self update: $text (see log)")
+}
+
 function RelaxedIT.Update.All
 {
     <#
@@ -873,10 +935,13 @@ function RelaxedIT.Update.All
         [int]$MaxHours = 0,
         [string]$LastrunTime = (Join-Path $script:RelaxedITRoot "Update.Modules.json")
     )
+    # why it failed, for the error code of the step: 10 = gallery, 20 = install, 30 = import test, 40 = no admin rights
+    $script:RelaxedITSelfUpdateCause = 0
 
     if ($Scope -eq "AllUsers" -and -not (Test-RelaxedITAdmin))
     {
         Write-RelaxedIT -logtext "[ERR] Please run this script as an administrator or -`$scope CurrentUser"
+        $script:RelaxedITSelfUpdateCause = 40
         return $false
     }
 
@@ -1282,26 +1347,38 @@ function Repair-RelaxedITInstallation
     <#
     .SYNOPSIS
         Self heal, runs on every task run: folder ACL, bootstrap, scheduled task.
+        Does everything first, then throws when something could not be repaired (cause of the first problem, all in the text).
     #>
-    $null = Set-RelaxedITRootAcl
-    $null = Install-RelaxedITBootstrap
+    $problems = New-Object System.Collections.ArrayList
+    if (-not (Set-RelaxedITRootAcl)) { $null = $problems.Add(@(10, "folder permissions not set")) }
+    if (-not (Install-RelaxedITBootstrap)) { $null = $problems.Add(@(20, "bootstrap.ps1 not installed")) }
     if (-not (Test-RelaxedITTask))
     {
         Write-RelaxedIT -logtext "[REPAIR] scheduled task missing or changed -> register again" -ForegroundColor Yellow
-        $null = Register-RelaxedITTask
+        if (-not (Register-RelaxedITTask)) { $null = $problems.Add(@(30, "update task not registered")) }
     }
     # second leg: watchdog (5.1 only), so the update chain can heal even when bootstrap/pwsh/this module stop working
-    $null = Install-RelaxedITWatchdog
+    if (-not (Install-RelaxedITWatchdog)) { $null = $problems.Add(@(40, "watchdog.ps1 not installed")) }
     if (-not (Test-RelaxedITWatchdogTask))
     {
         Write-RelaxedIT -logtext "[REPAIR] watchdog task missing or changed -> register again" -ForegroundColor Yellow
-        $null = Register-RelaxedITWatchdogTask
+        if (-not (Register-RelaxedITWatchdogTask)) { $null = $problems.Add(@(40, "watchdog task not registered")) }
     }
     # 3rd party part: data folder ACL (request\ user writable) + user notify task
-    try { Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty } catch { Write-RelaxedIT -logtext "[WRN] RelaxedIT.3rdParty not loadable: $($_.Exception.Message)" }
+    try { Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty }
+    catch
+    {
+        Write-RelaxedIT -logtext "[WRN] RelaxedIT.3rdParty not loadable: $($_.Exception.Message)"
+        $null = $problems.Add(@(50, "RelaxedIT.3rdParty not loadable"))
+    }
     if (Get-Command Repair-RelaxedIT3rdParty -ErrorAction SilentlyContinue)
     {
-        Repair-RelaxedIT3rdParty
+        try { Repair-RelaxedIT3rdParty }
+        catch { $null = $problems.Add(@(60, "3rd party part: $($_.Exception.Message)")) }
+    }
+    if ($problems.Count -gt 0)
+    {
+        throw (New-RelaxedITStepError -Cause $problems[0][0] -Message ("not repaired: " + (($problems | ForEach-Object { $_[1] }) -join "; ")))
     }
 }
 
@@ -1319,7 +1396,7 @@ function Invoke-RelaxedITFallback
     Write-RelaxedIT -logtext "[START] fallback in Windows PowerShell $($PSVersionTable.PSVersion) (pwsh 7 missing)"
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
     $cfg = Get-RelaxedITClientConfig
-    $null = Invoke-RelaxedITStep "self update (5.1)" { $null = RelaxedIT.Update.All -MaxHours ([int]$cfg.moduleUpdateHours) }
+    $null = Invoke-RelaxedITStep "self update (5.1)" { Invoke-RelaxedITSelfUpdateStep -MaxHours ([int]$cfg.moduleUpdateHours) }
     $null = Invoke-RelaxedITStep "self heal (5.1)" { $null = Repair-RelaxedITInstallation }
     # bootstrap already tried choco + winget this run, here the MSI straight from GitHub (~100 MB: at most once a day)
     $msiStamp = Join-Path $script:RelaxedITRoot "PwshMsi.json"
@@ -1340,16 +1417,55 @@ function Invoke-RelaxedITFallback
 # ---------------------------------------------------------------------------------------------
 # resources (choco, pwsh, Az modules)
 # ---------------------------------------------------------------------------------------------
+$script:RelaxedITResourceModules = @("Az.Resources", "Az.Storage", "AzTable", "PSWindowsUpdate")
+
+function Get-RelaxedITMissingResource
+{
+    <#
+    .SYNOPSIS
+        What RelaxedIT.Resources.Install should have installed but is not there: Cause (error code) + Name. Only looks.
+    #>
+    if (-not (Get-RelaxedITChocoPath)) { [pscustomobject]@{ Cause = 10; Name = "choco" } }
+    if (-not (Get-RelaxedITPwshPath)) { [pscustomobject]@{ Cause = 20; Name = "pwsh 7" } }
+    foreach ($module in $script:RelaxedITResourceModules)
+    {
+        if (-not (Get-Module -ListAvailable -Name $module)) { [pscustomobject]@{ Cause = 30; Name = "module $module" } }
+    }
+}
+
+function Invoke-RelaxedITResourceStep
+{
+    <#
+    .SYNOPSIS
+        Step "resources": looks every run what is missing, installs at most every -MaxHours (something missing: every 24 h).
+        Throws as long as something is missing, also in the hours between two attempts.
+    #>
+    param (
+        [int]$MaxHours = 72,
+        [string]$LastrunTime = (Join-Path $script:RelaxedITRoot "Resources.json")
+    )
+    $missing = @(Get-RelaxedITMissingResource)
+    if ($missing.Count -gt 0) { $MaxHours = [math]::Min($MaxHours, 24) }
+    if (Compare-LastRun -LastrunTime $LastrunTime -maxHours $MaxHours)
+    {
+        # timestamp first: also a crashing installer is only tried once a day, not every hour
+        Update-LastRunTime -LastrunTime $LastrunTime
+        $null = RelaxedIT.Resources.Install
+        $missing = @(Get-RelaxedITMissingResource)
+    }
+    if ($missing.Count -gt 0)
+    {
+        throw (New-RelaxedITStepError -Cause $missing[0].Cause -Message "missing: $(($missing | ForEach-Object { $_.Name }) -join ', ')")
+    }
+}
+
 function RelaxedIT.Resources.Install
 {
     param (
         [string]$Scope = "AllUsers"
     )
 
-    # Define the modules to check and install
-    $modules = @("Az.Resources", "Az.Storage", "AzTable", "PSWindowsUpdate")
-
-    foreach ($module in $modules)
+    foreach ($module in $script:RelaxedITResourceModules)
     {
         if (-not (Get-Module -ListAvailable -Name $module))
         {
@@ -1660,63 +1776,63 @@ function Get-RelaxedITTaskStep
                   notDue     only when patching is not due (hourly runs between the 8 h runs)
                   due        the patching itself, its output is the child exit code
                   afterPatch after the patching (also when it failed)
+        Key/Code  telemetry name and error code of the step: code + cause (docs/step-error-codes.md). Never reuse or change them
         Required  $true = cannot be switched off via relaxedit.json "disabledSteps" (self healing + patching)
     #>
     @(
-        [pscustomobject]@{ Name = "self update"; When = "always"; Required = $true; Script = {
+        [pscustomobject]@{ Name = "self update"; Key = "SelfUpdate"; Code = 100; When = "always"; Required = $true; Script = {
                 param($ctx)
-                $null = RelaxedIT.Update.All -MaxHours ([int]$ctx.Config.moduleUpdateHours)
+                Invoke-RelaxedITSelfUpdateStep -MaxHours ([int]$ctx.Config.moduleUpdateHours)
             }
         }
-        [pscustomobject]@{ Name = "self heal"; When = "always"; Required = $true; Script = {
+        [pscustomobject]@{ Name = "self heal"; Key = "SelfHeal"; Code = 200; When = "always"; Required = $true; Script = {
                 param($ctx)
                 $null = Repair-RelaxedITInstallation
             }
         }
-        [pscustomobject]@{ Name = "resources"; When = "always"; Required = $false; Script = {
+        [pscustomobject]@{ Name = "resources"; Key = "Resources"; Code = 300; When = "always"; Required = $false; Script = {
                 param($ctx)
-                $resStamp = Join-Path $ctx.Root "Resources.json"
-                if (Compare-LastRun -LastrunTime $resStamp -maxHours ([int]$ctx.Config.moduleUpdateHours))
-                {
-                    $null = RelaxedIT.Resources.Install
-                    Update-LastRunTime -LastrunTime $resStamp
-                }
+                Invoke-RelaxedITResourceStep -MaxHours ([int]$ctx.Config.moduleUpdateHours) -LastrunTime (Join-Path $ctx.Root "Resources.json")
             }
         }
-        [pscustomobject]@{ Name = "module cleanup"; When = "always"; Required = $false; Script = {
+        [pscustomobject]@{ Name = "module cleanup"; Key = "ModuleCleanup"; Code = 400; When = "always"; Required = $false; Script = {
                 # every run, not only with the 72 h self update: keeps newest 2 versions per module (both roots)
                 param($ctx)
                 $removed = Remove-RelaxedITOldModuleVersions -Keep 2
                 if ($removed -gt 0) { Write-RelaxedIT -logtext "[INF] removed $removed old module version(s)" }
             }
         }
-        [pscustomobject]@{ Name = "log cleanup"; When = "always"; Required = $false; Script = {
+        [pscustomobject]@{ Name = "log cleanup"; Key = "LogCleanup"; Code = 500; When = "always"; Required = $false; Script = {
                 param($ctx)
                 $removed = Remove-RelaxedITOldLogs -Days 90
                 if ($removed -gt 0) { Write-RelaxedIT -logtext "[INF] removed $removed old log file(s)" }
             }
         }
-        [pscustomobject]@{ Name = "user requests"; When = "notDue"; Required = $false; Script = {
+        [pscustomobject]@{ Name = "user requests"; Key = "UserRequests"; Code = 600; When = "notDue"; Required = $false; Script = {
                 # user clicked "Ja" in the popup: patch only those apps now, do not wait for the 8 h run
                 param($ctx)
                 Import-RelaxedITModuleNewest -Name RelaxedIT.3rdParty
                 if (Test-RelaxedIT3rdPartyRequestPending)
                 {
-                    $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update -OnlyRequested" -TimeoutMinutes $ctx.PatchTimeoutMinutes `
+                    $rc = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update -OnlyRequested" -TimeoutMinutes $ctx.PatchTimeoutMinutes `
                         -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update -OnlyRequested"
+                    Assert-RelaxedITChildExitCode -Name "patching on request" -ExitCode $rc
                 }
             }
         }
-        [pscustomobject]@{ Name = "3rd party patching"; When = "due"; Required = $true; Script = {
+        [pscustomobject]@{ Name = "3rd party patching"; Key = "Patching"; Code = 700; When = "due"; Required = $true; Script = {
                 param($ctx)
-                Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update" -TimeoutMinutes $ctx.PatchTimeoutMinutes `
+                $rc = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.Update" -TimeoutMinutes $ctx.PatchTimeoutMinutes `
                     -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.Update"
+                $rc # first the result for the task, then the error of the step
+                Assert-RelaxedITChildExitCode -Name "3rd party patching" -ExitCode $rc
             }
         }
-        [pscustomobject]@{ Name = "driver updates"; When = "afterPatch"; Required = $false; Script = {
+        [pscustomobject]@{ Name = "driver updates"; Key = "DriverUpdates"; Code = 800; When = "afterPatch"; Required = $false; Script = {
                 param($ctx)
-                $null = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.WindowsDrivers" -TimeoutMinutes $ctx.DriverTimeoutMinutes `
+                $rc = Invoke-RelaxedITChildProcess -Name "RelaxedIT.3rdParty.WindowsDrivers" -TimeoutMinutes $ctx.DriverTimeoutMinutes `
                     -Command "Import-Module RelaxedIT.3rdParty -Force -ErrorAction Stop; RelaxedIT.3rdParty.WindowsDrivers"
+                Assert-RelaxedITChildExitCode -Name "driver updates" -ExitCode $rc
             }
         }
     )
@@ -1747,10 +1863,11 @@ function Invoke-RelaxedITTaskPhase
             {
                 Write-RelaxedIT -logtext "[SKIP] step ""$($step.Name)"" disabled in relaxedit.json"
                 Add-RelaxedITRunStep -Name $step.Name -Status "disabled"
+                if ($step.Key) { $script:RelaxedITStepCodes[$step.Key] = 0 }
                 continue
             }
         }
-        Invoke-RelaxedITStep -Name $step.Name -Script $step.Script -ArgumentList @(, $Context)
+        Invoke-RelaxedITStep -Name $step.Name -Script $step.Script -ArgumentList @(, $Context) -Key $step.Key -Code ([int]$step.Code)
     }
 }
 
@@ -1792,10 +1909,12 @@ function Add-RelaxedITRunStep
         [string]$Name,
         [string]$Status,
         [double]$Seconds = 0,
-        [string]$ErrorText = $null
+        [string]$ErrorText = $null,
+        [int]$Code = 0
     )
     if ($null -eq $script:RelaxedITRun) { return }
     $entry = [ordered]@{ name = $Name; status = $Status; seconds = [math]::Round($Seconds, 1) }
+    if ($Code -gt 0) { $entry["code"] = $Code }
     if ($ErrorText) { $entry["error"] = $ErrorText }
     $null = $script:RelaxedITRun.steps.Add($entry)
 }
@@ -1887,6 +2006,8 @@ function Send-RelaxedITRunReportAzLog
 $script:RelaxedITTelemetryUrl = "https://api.relaxedit-telemetry.workers.dev/v1/event"
 # app name of the 3rd party patching run in the telemetry (see docs/spec-telemetry.md for the list of apps)
 $script:RelaxedITTelemetryApp = "relaxedit-3rdparty"
+# app name of the step errors, kept apart from the patch run: an hourly step error must not look like a failed patch run
+$script:RelaxedITTelemetryStepApp = "relaxedit-update"
 $script:RelaxedITTelemetryActions = @("Done", "DoneWithErrors", "Error")
 
 function Get-RelaxedITInstallId
@@ -1954,6 +2075,49 @@ function Test-RelaxedITTelemetryEnabled
     return ("$($Config.telemetry)".ToLower() -notin @("false", "0", "off", "no"))
 }
 
+function New-RelaxedITTelemetryEvent
+{
+    <#
+    .SYNOPSIS
+        The fields every "run" event has: random install id, app, version, action, ring, PowerShell and Windows build.
+    #>
+    param (
+        [Parameter(Mandatory = $true)]$Run,
+        [Parameter(Mandatory = $true)][string]$App,
+        [Parameter(Mandatory = $true)][string]$Action,
+        [string]$Root = $script:RelaxedITRoot
+    )
+    $os = 0
+    try { $os = [System.Environment]::OSVersion.Version.Build } catch { }
+    return [ordered]@{
+        v          = 1
+        installId  = Get-RelaxedITInstallId -Root $Root
+        app        = $App
+        appVersion = [string]$Run.version
+        event      = "run"
+        action     = $Action
+        ring       = [int]$Run.ring
+        ps         = "$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
+        os         = [int]$os
+    }
+}
+
+function Send-RelaxedITTelemetryEvent
+{
+    <#
+    .SYNOPSIS
+        One POST, short timeout. Throws when it did not get there, the caller decides what that means.
+    #>
+    param (
+        [Parameter(Mandatory = $true)]$Payload,
+        [Parameter(Mandatory = $true)][string]$Url,
+        [int]$TimeoutSec = 3
+    )
+    $body = [pscustomobject]$Payload | ConvertTo-Json -Depth 3 -Compress
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $null = Invoke-WebRequest -Uri $Url -Method Post -Body $body -ContentType "application/json" -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
+}
+
 function Get-RelaxedITTelemetryPayload
 {
     <#
@@ -1965,19 +2129,7 @@ function Get-RelaxedITTelemetryPayload
         [Parameter(Mandatory = $true)]$Run,
         [string]$Root = $script:RelaxedITRoot
     )
-    $os = 0
-    try { $os = [System.Environment]::OSVersion.Version.Build } catch { }
-    $payload = [ordered]@{
-        v          = 1
-        installId  = Get-RelaxedITInstallId -Root $Root
-        app        = $script:RelaxedITTelemetryApp
-        appVersion = [string]$Run.version
-        event      = "run"
-        action     = [string]$Run.action
-        ring       = [int]$Run.ring
-        ps         = "$($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
-        os         = [int]$os
-    }
+    $payload = New-RelaxedITTelemetryEvent -Run $Run -App $script:RelaxedITTelemetryApp -Action ([string]$Run.action) -Root $Root
     if ($Run.patch)
     {
         $patch = [ordered]@{}
@@ -2027,9 +2179,7 @@ function Send-RelaxedITRunReportTelemetry
     if (-not $Url) { return }
     try
     {
-        $body = Get-RelaxedITTelemetryPayload -Run $Run -Root $Root | ConvertTo-Json -Depth 3 -Compress
-        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
-        $null = Invoke-WebRequest -Uri $Url -Method Post -Body $body -ContentType "application/json" -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
+        Send-RelaxedITTelemetryEvent -Payload (Get-RelaxedITTelemetryPayload -Run $Run -Root $Root) -Url $Url -TimeoutSec $TimeoutSec
         Write-RelaxedIT -logtext "[INF] telemetry sent ($($Run.action))"
         # self update result is out, do not send it twice
         Remove-Item -Path (Join-Path $Root "selfupdate.json") -Force -ErrorAction SilentlyContinue
@@ -2037,6 +2187,129 @@ function Send-RelaxedITRunReportTelemetry
     catch
     {
         Write-RelaxedIT -logtext "[INF] telemetry not sent (ignored): $($_.Exception.Message)"
+    }
+}
+
+function Get-RelaxedITStepState
+{
+    <#
+    .SYNOPSIS
+        steperrors.json: which steps are broken right now and what of it was already sent.
+          open      step key -> code, since, checked (last run that really executed the step)
+          sent      "key:code" -> when it was last sent
+          reported  the "key:code" list of the last event, empty = all fine
+          cleared   when the last "something is ok again" event was sent
+        Missing or unreadable file = empty state.
+    #>
+    param ([string]$Root = $script:RelaxedITRoot)
+    $state = @{ open = @{}; sent = @{}; reported = @(); cleared = $null }
+    $path = Join-Path $Root "steperrors.json"
+    if (-not (Test-Path -Path $path)) { return $state }
+    try
+    {
+        $json = Get-Content -Path $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        foreach ($p in $json.open.PSObject.Properties)
+        {
+            $state.open[$p.Name] = @{ code = [int]$p.Value.code; since = ConvertTo-RelaxedITTaskDate $p.Value.since; checked = ConvertTo-RelaxedITTaskDate $p.Value.checked }
+        }
+        foreach ($p in $json.sent.PSObject.Properties) { $state.sent[$p.Name] = ConvertTo-RelaxedITTaskDate $p.Value }
+        $state.reported = @($json.reported | Where-Object { $_ } | ForEach-Object { "$_" })
+        $state.cleared = ConvertTo-RelaxedITTaskDate $json.cleared
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[INF] steperrors.json unreadable, starting new: $($_.Exception.Message)"
+        $state = @{ open = @{}; sent = @{}; reported = @(); cleared = $null }
+    }
+    return $state
+}
+
+function Save-RelaxedITStepState
+{
+    param ([Parameter(Mandatory = $true)][hashtable]$State, [string]$Root = $script:RelaxedITRoot)
+    $iso = { param($d) if ($d) { ([datetime]$d).ToUniversalTime().ToString("o") } }
+    $open = [ordered]@{}
+    foreach ($k in ($State.open.Keys | Sort-Object)) { $o = $State.open[$k]; $open[$k] = [ordered]@{ code = $o.code; since = & $iso $o.since; checked = & $iso $o.checked } }
+    $sent = [ordered]@{}
+    foreach ($k in ($State.sent.Keys | Sort-Object)) { $sent[$k] = & $iso $State.sent[$k] }
+    $path = Join-Path $Root "steperrors.json"
+    [pscustomobject]@{ open = $open; sent = $sent; reported = @($State.reported); cleared = & $iso $State.cleared } |
+        ConvertTo-Json -Depth 4 | Set-Content -Path "$path.tmp" -Encoding UTF8
+    Move-Item -Path "$path.tmp" -Destination $path -Force
+}
+
+function Send-RelaxedITStepTelemetry
+{
+    <#
+    .SYNOPSIS
+        End of every task run: tells the telemetry which steps are broken on this client, as numbers only
+        (counters errSelfUpdate = 110, ...). One event with the complete state, app "relaxedit-update".
+    .DESCRIPTION
+        Sends when a step error (step + code) was not sent in the last 24 h, or when an error that was sent is gone
+        (action "Done" when nothing is left, also at most once in 24 h). Everything fine and nothing sent before = no event.
+        A step that did not run this time (drivers only run with the patching) keeps its last result, for 7 days at most.
+        Never throws. Not sent = next run tries again.
+    #>
+    param (
+        [Parameter(Mandatory = $true)]$Run,
+        [Parameter(Mandatory = $true)][hashtable]$Codes,
+        [string]$Url = $script:RelaxedITTelemetryUrl,
+        [int]$TimeoutSec = 3,
+        [string]$Root = $script:RelaxedITRoot,
+        [datetime]$Now = (Get-Date)
+    )
+    if (-not $Url) { return }
+    try
+    {
+        $Now = $Now.ToUniversalTime()
+        $day = $Now.AddHours(-24)
+        $isOld = { param($d, $limit) (-not $d) -or ([datetime]$d).ToUniversalTime() -le $limit }
+        $state = Get-RelaxedITStepState -Root $Root
+
+        foreach ($key in $Codes.Keys)
+        {
+            $code = [int]$Codes[$key]
+            if ($code -le 0) { $state.open.Remove($key); continue }
+            $known = $state.open[$key]
+            $since = if ($known -and $known.code -eq $code) { $known.since } else { $Now }
+            $state.open[$key] = @{ code = $code; since = $since; checked = $Now }
+        }
+        foreach ($key in @($state.open.Keys)) { if (& $isOld $state.open[$key].checked $Now.AddDays(-7)) { $state.open.Remove($key) } }
+        foreach ($id in @($state.sent.Keys)) { if (& $isOld $state.sent[$id] $day) { $state.sent.Remove($id) } }
+
+        $current = @($state.open.Keys | Sort-Object | ForEach-Object { "${_}:$($state.open[$_].code)" })
+        $new = @($current | Where-Object { -not $state.sent.ContainsKey($_) })
+        $gone = @($state.reported | Where-Object { $current -notcontains $_ })
+        $tellGone = $gone.Count -gt 0 -and (& $isOld $state.cleared $day)
+
+        if ($new.Count -gt 0 -or $tellGone)
+        {
+            $payload = New-RelaxedITTelemetryEvent -Run $Run -App $script:RelaxedITTelemetryStepApp -Root $Root `
+                -Action $(if ($current.Count -gt 0) { "DoneWithErrors" } else { "Done" })
+            if ($current.Count -gt 0)
+            {
+                $counters = [ordered]@{}
+                foreach ($key in ($state.open.Keys | Sort-Object)) { $counters["err$key"] = $state.open[$key].code }
+                $payload["counters"] = $counters
+            }
+            try
+            {
+                Send-RelaxedITTelemetryEvent -Payload $payload -Url $Url -TimeoutSec $TimeoutSec
+                Write-RelaxedIT -logtext "[INF] telemetry sent, step errors: $(if ($current.Count -gt 0) { $current -join ', ' } else { 'none any more' })"
+                foreach ($id in $current) { $state.sent[$id] = $Now }
+                $state.reported = $current
+                if ($gone.Count -gt 0) { $state.cleared = $Now }
+            }
+            catch
+            {
+                Write-RelaxedIT -logtext "[INF] telemetry (step errors) not sent, next run tries again: $($_.Exception.Message)"
+            }
+        }
+        Save-RelaxedITStepState -State $state -Root $Root
+    }
+    catch
+    {
+        Write-RelaxedIT -logtext "[INF] telemetry (step errors) skipped: $($_.Exception.Message)"
     }
 }
 
@@ -2120,6 +2393,8 @@ $script:RelaxedITReporters = [ordered]@{
     azlog     = "Send-RelaxedITRunReportAzLog"
     telemetry = "Send-RelaxedITRunReportTelemetry"
 }
+# error code of the step "report <name>". telemetry has none: it never fails a run and could not report itself
+$script:RelaxedITReporterCodes = @{ azlog = 900 }
 
 function Send-RelaxedITRunReport
 {
@@ -2143,7 +2418,8 @@ function Send-RelaxedITRunReport
             Write-RelaxedIT -logtext "[WRN] unknown reporter ""$name"" in relaxedit.json, known: $($script:RelaxedITReporters.Keys -join ', ')" -ForegroundColor Yellow
             continue
         }
-        $null = Invoke-RelaxedITStep "report $name ($($run.action))" { param($c, $r) & $c -Run $r } -ArgumentList @($cmd, $run)
+        $null = Invoke-RelaxedITStep "report $name ($($run.action))" { param($c, $r) & $c -Run $r } -ArgumentList @($cmd, $run) `
+            -Key $(if ($script:RelaxedITReporterCodes[$name]) { "Report" + $name.Substring(0, 1).ToUpper() + $name.Substring(1).ToLower() }) -Code ([int]$script:RelaxedITReporterCodes[$name])
     }
 }
 
@@ -2174,6 +2450,8 @@ function RelaxedIT.Update.Task
     # log first: also the "another run is active" line belongs into the daily task log
     Start-RelaxedLog -action "Update.Task" -Daily
     $script:RelaxedITStepErrors = 0
+    $script:RelaxedITStepCodes = @{}
+    $telemetryOn = $false
 
     $mutex = New-Object System.Threading.Mutex($false, "Global\RelaxedIT.UpdateTask")
     $hasLock = $false
@@ -2282,6 +2560,8 @@ function RelaxedIT.Update.Task
         # final state of the run (end time, exit code, all steps) - reporters already got their copy
         if ($script:RelaxedITRun)
         {
+            # here and not as reporter: only now all steps are done, also the drivers after the patching
+            if ($telemetryOn) { Send-RelaxedITStepTelemetry -Run $script:RelaxedITRun -Codes $script:RelaxedITStepCodes }
             $script:RelaxedITRun.end = (Get-Date).ToString("o")
             try { $null = Save-RelaxedITRun } catch { Write-RelaxedIT -logtext "[WRN] run.json not written: $($_.Exception.Message)" }
             $script:RelaxedITRun = $null
