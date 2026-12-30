@@ -8,6 +8,19 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 [README.md](README.md)
 
+## [Unreleased]
+
+### Fixed: winget zip packages failed in every SYSTEM run (2026-12-30)
+
+`Failed to extract the contents of the archive`, exit -1978335140, for every package winget downloads as a zip.
+winget extracts with the Windows Shell API by default, most likely that does not work as SYSTEM.
+
+- before the winget upgrades the setting `installBehavior.archiveExtractionMethod` = `tar` is set, only for the system
+  account, never for a user. Other values stay, a settings file with comments or broken JSON is left alone (`[WRN]`).
+  Not yet proven on a client that tar solves it as SYSTEM.
+- winget upgrade failed or hung: the error lines of winget's own log (with the extract error code) and the path of that
+  log are in the RelaxedIT log, like for choco. winget deletes its old logs itself (7 days, 128 MB).
+
 ## [0.1.15] - 2026-12-30
 
 ### Added: error codes per step, reported by telemetry (2026-12-23)

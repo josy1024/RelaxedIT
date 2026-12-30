@@ -371,6 +371,116 @@ function Get-RelaxedITTailText
     return (($clean | Select-Object -Last $Count) -join " | ")
 }
 
+function ConvertFrom-RelaxedITWingetInfo
+{
+    <#
+    .SYNOPSIS
+        Settings file and log folder from the output of "winget --info". Language independent: looks at the paths only.
+    .DESCRIPTION
+        Asked instead of guessed: without package identity (SYSTEM) winget uses other folders than for a normal user.
+    #>
+    param ([string[]]$Lines)
+    $paths = [pscustomobject]@{ Settings = ""; LogDir = "" }
+    foreach ($line in @($Lines))
+    {
+        if ("$line" -notmatch '(?<path>(%\w+%|[A-Za-z]:)[\\/].*?)\s*$') { continue }
+        $path = [Environment]::ExpandEnvironmentVariables($Matches["path"]).Replace("/", "\")
+        if ($path -like "*\settings.json") { $paths.Settings = $path }
+        elseif ($path -match '\\(DiagOutputDir|WinGet\\defaultState)$') { $paths.LogDir = $path }
+    }
+    return $paths
+}
+
+function Get-RelaxedITWingetDataPath
+{
+    <#
+    .SYNOPSIS
+        Settings file and log folder winget uses for the current account. Empty values when winget does not tell, never throws.
+    #>
+    $lines = @()
+    try { $lines = (Invoke-RelaxedITWinget -Arguments @("--info") -TimeoutMinutes 2).Lines }
+    catch { Write-RelaxedIT -logtext "[WRN] winget --info: $($_.Exception.Message)" }
+    return (ConvertFrom-RelaxedITWingetInfo -Lines $lines)
+}
+
+function Test-RelaxedITSystemAccount
+{
+    return [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem
+}
+
+function Set-RelaxedITWingetTarExtraction
+{
+    <#
+    .SYNOPSIS
+        winget setting installBehavior.archiveExtractionMethod = tar, only for the system account, never throws.
+    .DESCRIPTION
+        By default winget extracts zip packages with the Windows Shell API, that fails in the SYSTEM task
+        (exit -1978335140). Other values stay. A file with comments or broken JSON is left alone (warning).
+    #>
+    param ([string]$Path)
+    if (-not (Test-RelaxedITSystemAccount)) { return }
+    if (-not $Path) { Write-RelaxedIT -logtext "[WRN] winget settings: file location unknown, tar extraction not set"; return }
+    $tmp = "$Path.tmp"
+    try
+    {
+        $settings = [pscustomobject]@{}
+        $raw = ""
+        if (Test-Path -LiteralPath $Path) { $raw = [System.IO.File]::ReadAllText($Path) }
+        if ($raw.Trim())
+        {
+            # look for comments outside of strings: ConvertTo-Json would drop them
+            if (($raw -replace '"(\\.|[^"\\])*"', '""') -match '//|/\*') { throw "file has comments" }
+            if (-not $raw.TrimStart().StartsWith("{")) { throw "no JSON object" }
+            $settings = $raw | ConvertFrom-Json -ErrorAction Stop
+        }
+
+        $behavior = $settings.installBehavior
+        if ($null -eq $behavior)
+        {
+            $behavior = [pscustomobject]@{}
+            $settings | Add-Member -NotePropertyName installBehavior -NotePropertyValue $behavior -Force
+        }
+        if ($behavior -isnot [System.Management.Automation.PSCustomObject]) { throw "installBehavior is not an object" }
+        if ($behavior.archiveExtractionMethod -eq "tar") { return }
+        $behavior | Add-Member -NotePropertyName archiveExtractionMethod -NotePropertyValue "tar" -Force
+
+        $dir = Split-Path -Path $Path
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        # not Write-RelaxedITJsonFile: Windows PowerShell 5.1 would write a BOM into a file that belongs to winget
+        [System.IO.File]::WriteAllText($tmp, ($settings | ConvertTo-Json -Depth 20))
+        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+        Write-RelaxedIT -logtext "[INF] winget settings: archiveExtractionMethod = tar in ""$Path"""
+    }
+    catch
+    {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Write-RelaxedIT -logtext "[WRN] winget settings ""$Path"" not changed, tar extraction not set: $($_.Exception.Message)"
+    }
+}
+
+function Get-RelaxedITWingetLogDetail
+{
+    <#
+    .SYNOPSIS
+        winget's own log of the call for -Id since -Since: Path and Text (last error lines). Nothing when there is none.
+    .DESCRIPTION
+        winget always writes this log and deletes old ones itself (default: 7 days, 128 MB).
+        "winget --log" is something else: the log of the installer, which never starts when extracting fails.
+    #>
+    param ([string]$LogDir, [string]$Id, [datetime]$Since, [int]$Count = 5)
+    if (-not $LogDir) { return }
+    $files = @(Get-ChildItem -LiteralPath $LogDir -Filter "WinGet-*.log" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -ge $Since } | Sort-Object -Property LastWriteTime -Descending)
+    foreach ($f in $files)
+    {
+        $lines = @(Get-Content -LiteralPath $f.FullName -Encoding UTF8 -ErrorAction SilentlyContinue)
+        if (-not ($lines -like "*invoked with arguments:*'$Id'*")) { continue }
+        # the extract error is only level <I> in winget
+        $relevant = @($lines | Where-Object { $_ -match '<[EC]>|Failed to extract' } | ForEach-Object { $_ -replace '^[\d\-]+ [\d:.]+ ', '' })
+        return [pscustomobject]@{ Path = $f.FullName; Text = (Get-RelaxedITTailText -Lines $relevant -Count $Count) }
+    }
+}
+
 function Test-RelaxedITWingetTruncated
 {
     <#
@@ -885,8 +995,11 @@ function RelaxedIT.3rdParty.Update
     }
     catch { Write-RelaxedIT "[WRN] choco: $($_.Exception.Message)" }
 
+    $wingetPaths = $null
     if (Get-RelaxedITWingetPath)
     {
+        $wingetPaths = Get-RelaxedITWingetDataPath
+        Set-RelaxedITWingetTarExtraction -Path $wingetPaths.Settings
         $enginesTried++
         try
         {
@@ -958,6 +1071,7 @@ function RelaxedIT.3rdParty.Update
         else
         {
             Write-RelaxedIT "[Upgrading] $($item.Engine) ""$($item.Id)"" $($item.Current) -> $($item.Available)"
+            $started = Get-Date
             if ($item.Engine -eq "choco")
             {
                 $chocoArgs = @("upgrade", $item.Id, "-y", "--no-progress")
@@ -986,6 +1100,16 @@ function RelaxedIT.3rdParty.Update
                 # why it failed, right in our log (choco keeps the full story in its own log)
                 Write-RelaxedIT "[ERR] $($item.Engine) output ""$($item.Id)"": $(Get-RelaxedITTailText -Lines $toolOut -Count 15)"
                 if ($item.Engine -eq "choco") { Write-RelaxedIT "[INF] full choco log: ""$(Join-Path $env:ProgramData 'chocolatey\logs\chocolatey.log')""" }
+                else
+                {
+                    $detail = Get-RelaxedITWingetLogDetail -LogDir $wingetPaths.LogDir -Id $item.Id -Since $started
+                    if ($detail)
+                    {
+                        if ($detail.Text) { Write-RelaxedIT "[ERR] winget log ""$($item.Id)"": $($detail.Text)" }
+                        Write-RelaxedIT "[INF] full winget log: ""$($detail.Path)"""
+                    }
+                    else { Write-RelaxedIT "[INF] no winget log found for ""$($item.Id)"" in ""$($wingetPaths.LogDir)""" }
+                }
             }
         }
 
