@@ -75,6 +75,7 @@ kann sich der Client selbst reparieren.
 ## Patching (PR 2)
 
 * Erst `choco upgrade all`, dann `winget upgrade --all`. Von choco verwaltete Apps überspringt der Agent bei winget (App-Map in `3rdParty.json`, Prefix-Match auf die winget-Id). Statt `winget pin` wird nichts am winget-Zustand verändert, das ist einfacher und hinterlässt keinen Zustand.
+  Einzige Ausnahme: für das Systemkonto setzt der Agent `archiveExtractionMethod` = `tar` in der settings.json von winget, damit ZIP-Pakete auch im SYSTEM-Task entpackt werden.
   Ping-Pong (dieselbe App zwei Läufe hintereinander) gibt eine Warnung.
 * App offen: Vorab-Check über eine Prozess-Map der gängigsten Apps (`3rdParty.json`), sonst zählt ein Fehlschlag als "busy".
 * Eskalation pro App: 1. und 2. Mal still überspringen, ab dem 3. Mal Popup (Ja / Nein), ab Tag 3 zusätzlich Sprachausgabe. "Ja" heißt: User schließt die Apps, der SYSTEM-Task patcht sie innerhalb der nächsten Stunde. "Nein" erinnert nach 4 h wieder.

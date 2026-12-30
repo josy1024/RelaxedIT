@@ -259,6 +259,168 @@ Describe "Invoke-RelaxedITTool (package upgrades with timeout)" {
     }
 }
 
+Describe "winget extracts zip packages with tar (system account)" {
+    BeforeAll {
+        # what "winget --info" prints: SYSTEM has no package identity, a normal user has
+        $script:infoSystem = @(
+            "WinGet Directories",
+            "-----------------------------------------------------------------",
+            "Logs                    %TEMP%\WinGet\defaultState",
+            "User Settings           %LOCALAPPDATA%\Microsoft/WinGet\Settings\defaultState\settings.json",
+            "Portable Links (User)   %LOCALAPPDATA%\Microsoft\WinGet\Links"
+        )
+    }
+    BeforeEach {
+        $script:settings = Join-Path $script:tmp ("winget-" + [guid]::NewGuid() + "\settings.json")
+        New-Item -ItemType Directory -Path (Split-Path $script:settings) -Force | Out-Null
+        $script:log = New-Object System.Collections.Generic.List[string]
+        Mock -ModuleName RelaxedIT.3rdParty Write-RelaxedIT { $script:log.Add($logtext) }
+        Mock -ModuleName RelaxedIT.3rdParty Test-RelaxedITSystemAccount { $true }
+    }
+
+    It "reads settings file and log folder from 'winget --info', any language" {
+        $p = ConvertFrom-RelaxedITWingetInfo -Lines $script:infoSystem
+        $p.Settings | Should -Be (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Settings\defaultState\settings.json")
+        $p.LogDir | Should -Be ([Environment]::ExpandEnvironmentVariables("%TEMP%\WinGet\defaultState"))
+
+        $p = ConvertFrom-RelaxedITWingetInfo -Lines @(
+            "Protokolle              %LOCALAPPDATA%\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir",
+            "Benutzereinstellungen   C:\Some Dir\LocalState\settings.json  ")
+        $p.Settings | Should -Be "C:\Some Dir\LocalState\settings.json"
+        $p.LogDir | Should -BeLike "*\LocalState\DiagOutputDir"
+    }
+
+    It "gives empty paths when winget prints something else" {
+        $p = ConvertFrom-RelaxedITWingetInfo -Lines @("Windows Package Manager", "")
+        $p.Settings | Should -BeNullOrEmpty
+        $p.LogDir | Should -BeNullOrEmpty
+    }
+
+    It "creates the settings file (also the folder), without BOM" {
+        Remove-Item -Path (Split-Path $script:settings) -Recurse
+        Set-RelaxedITWingetTarExtraction -Path $script:settings
+        (Get-Content -Path $script:settings -Raw | ConvertFrom-Json).installBehavior.archiveExtractionMethod | Should -Be "tar"
+        [System.IO.File]::ReadAllBytes($script:settings)[0] | Should -Be 0x7B
+    }
+
+    It "keeps all other values" {
+        '{ "$schema": "https://aka.ms/winget-settings.schema.json", "source": { "autoUpdateIntervalInMinutes": 7 },
+           "installBehavior": { "archiveExtractionMethod": "shellApi", "preferences": { "architectures": ["x64"], "scope": "machine" } } }' |
+            Set-Content -Path $script:settings
+        Set-RelaxedITWingetTarExtraction -Path $script:settings
+        $s = Get-Content -Path $script:settings -Raw | ConvertFrom-Json
+        $s.installBehavior.archiveExtractionMethod | Should -Be "tar"
+        $s.installBehavior.preferences.scope | Should -Be "machine"
+        $s.source.autoUpdateIntervalInMinutes | Should -Be 7
+        $s.'$schema' | Should -Be "https://aka.ms/winget-settings.schema.json"
+        Get-Content -Path $script:settings -Raw | Should -Match '"architectures":\s*\['
+    }
+
+    It "does not write when tar is already set" {
+        '{"installBehavior":{"archiveExtractionMethod":"tar"}}' | Set-Content -Path $script:settings
+        $before = Get-Content -Path $script:settings -Raw
+        Set-RelaxedITWingetTarExtraction -Path $script:settings
+        Get-Content -Path $script:settings -Raw | Should -BeExactly $before
+        $script:log.Count | Should -Be 0
+    }
+
+    It "warns and leaves the file alone: <Name>" -TestCases @(
+        @{ Name = "line comment"; Text = "{`r`n  // my note`r`n  `"source`": {}`r`n}" }
+        @{ Name = "block comment"; Text = '{ /* my note */ "source": {} }' }
+        @{ Name = "broken JSON"; Text = '{ "source": { ' }
+        @{ Name = "no object"; Text = '[ { "source": {} } ]' }
+        @{ Name = "installBehavior is text"; Text = '{ "installBehavior": "x" }' }
+    ) {
+        param ($Name, $Text)
+        [System.IO.File]::WriteAllText($script:settings, $Text)
+        { Set-RelaxedITWingetTarExtraction -Path $script:settings } | Should -Not -Throw
+        [System.IO.File]::ReadAllText($script:settings) | Should -BeExactly $Text
+        ($script:log -join "`n") | Should -Match "^\[WRN\]"
+        @(Get-ChildItem -Path (Split-Path $script:settings)).Count | Should -Be 1
+    }
+
+    It "never touches the settings of a normal user or admin" {
+        Mock -ModuleName RelaxedIT.3rdParty Test-RelaxedITSystemAccount { $false }
+        Set-RelaxedITWingetTarExtraction -Path $script:settings
+        Test-Path -Path $script:settings | Should -BeFalse
+    }
+
+    It "only warns when the path is unknown" {
+        { Set-RelaxedITWingetTarExtraction -Path "" } | Should -Not -Throw
+        ($script:log -join "`n") | Should -Match "^\[WRN\]"
+    }
+}
+
+Describe "winget log of a failed upgrade" {
+    BeforeAll {
+        $script:logDir = Join-Path $script:tmp "WinGet\defaultState"
+        New-Item -ItemType Directory -Path $script:logDir -Force | Out-Null
+        function script:New-WingetLog([string]$Name, [string]$Id, [datetime]$Written = (Get-Date))
+        {
+            $file = Join-Path $script:logDir $Name
+            @(
+                "2026-01-02 03:04:05.100 <I> [CLI ] WinGet invoked with arguments: 'upgrade' '--id' '$Id' '--exact'",
+                "2026-01-02 03:04:05.200 <E> [REPO] Failed to update source: winget",
+                "2026-01-02 03:04:05.300 <I> [CLI ] Extracting archive to: C:\x",
+                "2026-01-02 03:04:05.400 <I> [CLI ] Failed to extract archive with code -2147221164"
+            ) | Set-Content -Path $file
+            (Get-Item -Path $file).LastWriteTime = $Written
+            return $file
+        }
+    }
+
+    It "finds the log of this package and this run, returns only the relevant lines" {
+        $now = Get-Date
+        $null = New-WingetLog -Name "WinGet-old.log" -Id "Me.App" -Written $now.AddHours(-1)
+        $mine = New-WingetLog -Name "WinGet-mine.log" -Id "Me.App" -Written $now.AddSeconds(1)
+        $null = New-WingetLog -Name "WinGet-other.log" -Id "Me.App.Other" -Written $now.AddSeconds(2)
+        $d = Get-RelaxedITWingetLogDetail -LogDir $script:logDir -Id "Me.App" -Since $now
+        $d.Path | Should -Be $mine
+        $d.Text | Should -Be "<E> [REPO] Failed to update source: winget | <I> [CLI ] Failed to extract archive with code -2147221164"
+    }
+
+    It "returns nothing without folder or matching log" {
+        Get-RelaxedITWingetLogDetail -LogDir "" -Id "Me.App" -Since (Get-Date) | Should -BeNullOrEmpty
+        Get-RelaxedITWingetLogDetail -LogDir (Join-Path $script:tmp "none") -Id "Me.App" -Since (Get-Date) | Should -BeNullOrEmpty
+        Get-RelaxedITWingetLogDetail -LogDir $script:logDir -Id "Not.There" -Since (Get-Date).AddHours(-2) | Should -BeNullOrEmpty
+    }
+
+    It "update run: tar is set before the upgrade, code and log path are in our log" {
+        $data = Join-Path $script:tmp "data"
+        New-Item -ItemType Directory -Path (Join-Path $data "request") -Force | Out-Null
+        @{ pending = @(@{ engine = "winget"; id = "Me.Zip"; name = "Zip"; current = "1"; available = "2"; busyCount = 0; firstBusy = $null
+                    failCount = 1; lastTry = $null; lastResult = "failed"; process = @(); level = 0 }) } | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $data "state.json")
+        @{ id = "Me.Zip" } | ConvertTo-Json | Set-Content -Path (Join-Path $data "request\a.json")
+        $script:settings = Join-Path $script:tmp "run\settings.json"
+        $script:log = New-Object System.Collections.Generic.List[string]
+        $script:tarAtUpgrade = $null
+
+        Mock -ModuleName RelaxedIT.3rdParty Write-RelaxedIT { $script:log.Add($logtext) }
+        Mock -ModuleName RelaxedIT.3rdParty Test-RelaxedITSystemAccount { $true }
+        Mock -ModuleName RelaxedIT.3rdParty Test-RelaxedITPendingReboot { $false }
+        Mock -ModuleName RelaxedIT.3rdParty Get-RelaxedIT3rdPartyChocoPath { $null }
+        Mock -ModuleName RelaxedIT.3rdParty Get-RelaxedITWingetPath { "winget.exe" }
+        Mock -ModuleName RelaxedIT.3rdParty Get-RelaxedITWingetOutdated {
+            [pscustomobject]@{ Engine = "winget"; Id = "Me.Zip"; Name = "Zip"; Current = "1"; Available = "2"; Pinned = $false }
+        }
+        Mock -ModuleName RelaxedIT.3rdParty Invoke-RelaxedITWinget {
+            if ($Arguments -contains "--info")
+            {
+                return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Lines = @("Logs   $($script:logDir)", "User Settings   $($script:settings)") }
+            }
+            $script:tarAtUpgrade = (Get-Content -Path $script:settings -Raw | ConvertFrom-Json).installBehavior.archiveExtractionMethod
+            $script:runLog = New-WingetLog -Name "WinGet-run.log" -Id "Me.Zip"
+            return [pscustomobject]@{ ExitCode = -1978335140; TimedOut = $false; Lines = @("Failed to extract the contents of the archive") }
+        }
+
+        RelaxedIT.3rdParty.Update -OnlyRequested -DataDir $data -config (Join-Path $script:tmp "none.json")
+
+        $script:tarAtUpgrade | Should -Be "tar"
+        ($script:log -join "`n") | Should -Match 'winget log "Me\.Zip".*Failed to extract archive with code -2147221164'
+        $script:log | Should -Contain "[INF] full winget log: ""$($script:runLog)"""
+    }
+}
+
 Describe "Get-RelaxedITTailText" {
     It "keeps the last non empty lines without progress garbage" {
         $t = Get-RelaxedITTailText -Lines @("a", "", "  - ", "b", "x`rc") -Count 2
