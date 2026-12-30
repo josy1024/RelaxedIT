@@ -8,6 +8,24 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 [README.md](README.md)
 
+## [Unreleased]
+
+### Fixed: Azure log did not send anything, the run still said "ok" (2026-12-23)
+
+Seen on NB501: `Azure.Data.Tables.dll could not be loaded` in every run since at least 2026-12-07. Three faults in a row:
+the check before loading made .NET remember "DLL not there"; the current Azure DLL wants .NET 10 libraries, pwsh 7.4 and
+7.5 do not have them; the row could not be built from a hashtable.
+
+- the row now goes out as one plain HTTPS request (Table REST API, insert or merge). No DLL, no nuget, nothing to install.
+  Same table, same columns, same `azlog.json`.
+- `Send-RelaxedITAzLogPing` throws when the row did not get there: the step `report azlog` is an error and the task ends
+  with exit code 1 instead of "ok". No token configured is still only a `[WRN]`.
+- the SAS token never lands in the log or in `run.json`, also not in error texts.
+- a first run without `azlog.json` no longer needs RelaxedIT.Tools.
+- `Install-RelaxedITAzLogPackage` does nothing any more (older RelaxedIT.Update versions still call it),
+  `Import-RelaxedITAzLogAssembly` is gone. `C:\ProgramData\RelaxedIT\packages` is no longer used and can be deleted.
+- the table is no longer created automatically, not even with an account key (a table SAS never could).
+
 ## [0.1.14] - 2026-12-22
 
 ### Added: RelaxedIT.ConsoleMenu, cursor menu for the console (2026-12-22)

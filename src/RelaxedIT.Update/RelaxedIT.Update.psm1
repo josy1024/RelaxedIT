@@ -1349,8 +1349,6 @@ function RelaxedIT.Resources.Install
     # Define the modules to check and install
     $modules = @("Az.Resources", "Az.Storage", "AzTable", "PSWindowsUpdate")
 
-    #DAUERT EWIG => CHOCO! Install-Package Azure.Data.Tables -ProviderName NuGet -Scope $Scope -Force -Confirm:$false -ErrorAction SilentlyContinue
-
     foreach ($module in $modules)
     {
         if (-not (Get-Module -ListAvailable -Name $module))
@@ -1404,16 +1402,12 @@ function RelaxedIT.Resources.OneclickInstall
             & $pwsh -NoProfile -ExecutionPolicy Bypass -Command "Import-Module RelaxedIT.Update; if (-not (RelaxedIT.Update.All -Scope '$Scope')) { exit 1 }" | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "RelaxedIT.Update.All in pwsh exit code $LASTEXITCODE (see log)" }
         }
-        $null = Invoke-RelaxedITStep "AzLog packages" {
-            & $pwsh -NoProfile -ExecutionPolicy Bypass -Command "Import-Module RelaxedIT.AzLog -ErrorAction Stop; Install-RelaxedITAzLogPackage" | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "Install-RelaxedITAzLogPackage in pwsh exit code $LASTEXITCODE" }
-        }
     }
     else
     {
         # fail-safe: without pwsh the modules are still updated (here, in Windows PowerShell 5.1). Before, they stayed
         # on the old version (e.g. 3rdParty 0.0.83 without Repair-RelaxedIT3rdParty) and the next steps broke.
-        Write-RelaxedIT -logtext "[WRN] pwsh 7 missing -> RelaxedIT modules are updated in Windows PowerShell 5.1, AzLog packages follow once pwsh is there" -ForegroundColor Yellow
+        Write-RelaxedIT -logtext "[WRN] pwsh 7 missing -> RelaxedIT modules are updated in Windows PowerShell 5.1" -ForegroundColor Yellow
         $null = Invoke-RelaxedITStep "RelaxedIT modules (Windows PowerShell 5.1)" {
             if (-not (RelaxedIT.Update.All -Scope $Scope)) { throw "RelaxedIT.Update.All reported errors (see log)" }
         }
@@ -1685,7 +1679,6 @@ function Get-RelaxedITTaskStep
                 if (Compare-LastRun -LastrunTime $resStamp -maxHours ([int]$ctx.Config.moduleUpdateHours))
                 {
                     $null = RelaxedIT.Resources.Install
-                    $null = Install-RelaxedITAzLogPackage
                     Update-LastRunTime -LastrunTime $resStamp
                 }
             }
