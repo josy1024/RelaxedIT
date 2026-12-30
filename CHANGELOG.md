@@ -10,6 +10,21 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 ## [Unreleased]
 
+### Added: error codes per step, reported by telemetry (2026-12-23)
+
+Until now only the patch run sent something. Errors in the hourly runs and in the driver update were invisible, and
+several steps said "ok" although something had failed.
+
+- every task step has a fixed code + cause (110 = self update, gallery not reachable), list: `docs/step-error-codes.md`.
+  In the task log, in `run.json` (`code`) and as numbers in the telemetry, never the error text.
+- one event per run with the complete state, app `relaxedit-update`, also from the hourly runs and after the driver
+  update. Same error at most once in 24 h, one "all fine again", nothing at all when everything is ok.
+  State: `C:\ProgramData\RelaxedIT\steperrors.json`.
+- honest steps: self update, self heal, resources, user requests, patching and driver updates are an error when they
+  did not work. The task then ends with exit code 1, also in the hourly runs.
+- resources: looks every run what is missing (choco, pwsh, modules), tries to install it once a day instead of every 72 h.
+- driver updates: a failed Windows Update search or a failed driver is an error, not "nothing available".
+
 ### Fixed: Azure log did not send anything, the run still said "ok" (2026-12-23)
 
 Seen on NB501: `Azure.Data.Tables.dll could not be loaded` in every run since at least 2026-12-07. Three faults in a row:
@@ -25,6 +40,12 @@ the check before loading made .NET remember "DLL not there"; the current Azure D
 - `Install-RelaxedITAzLogPackage` does nothing any more (older RelaxedIT.Update versions still call it),
   `Import-RelaxedITAzLogAssembly` is gone. `C:\ProgramData\RelaxedIT\packages` is no longer used and can be deleted.
 - the table is no longer created automatically, not even with an account key (a table SAS never could).
+
+### Fixed: winget fallback for pwsh 7 also works in the SYSTEM task (2026-12-23)
+
+- `bootstrap.ps1` (v6) and `Install-RelaxedITPwsh` looked for winget only on the PATH. SYSTEM does not have it there,
+  so the winget step was silently skipped. Now they also look into the newest DesktopAppInstaller folder.
+- winget exit code and last lines are in the log, also when winget is missing or cannot start
 
 ## [0.1.14] - 2026-12-22
 

@@ -413,6 +413,36 @@ Describe "without pwsh 7 (Windows PowerShell 5.1 fallback)" {
         Install-RelaxedITPwsh | Should -Be "C:\Program Files\PowerShell\7\pwsh.exe"
     }
 
+    It "finds winget without PATH (SYSTEM): newest DesktopAppInstaller folder that has winget.exe" {
+        $file = Join-Path (Split-Path -Parent $PSScriptRoot) "src/RelaxedIT.Update/bootstrap.ps1"
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "Get-WingetPath" }, $true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+        Mock Get-Command { $null } -ParameterFilter { $Name -eq "winget.exe" }
+        Mock -ModuleName RelaxedIT.Update Get-Command { $null } -ParameterFilter { $Name -eq "winget.exe" }
+
+        $old = $env:ProgramFiles
+        try
+        {
+            $env:ProgramFiles = Join-Path $script:tmp "pf-winget"
+            Get-WingetPath | Should -BeNullOrEmpty
+            Get-RelaxedITWingetExePath | Should -BeNullOrEmpty
+
+            $apps = Join-Path $env:ProgramFiles "WindowsApps"
+            # 1.9 < 1.22 as version (not as text), 1.99 has no winget.exe (resource package)
+            foreach ($v in @("1.9.0.0_x64", "1.22.0.0_x64", "1.99.0.0_neutral"))
+            {
+                $dir = Join-Path $apps "Microsoft.DesktopAppInstaller_$($v)__8wekyb3d8bbwe"
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                if ($v -notlike "*neutral") { New-Item -ItemType File -Path (Join-Path $dir "winget.exe") | Out-Null }
+            }
+            $want = Join-Path $apps "Microsoft.DesktopAppInstaller_1.22.0.0_x64__8wekyb3d8bbwe" | Join-Path -ChildPath "winget.exe"
+            Get-WingetPath | Should -Be $want
+            Get-RelaxedITWingetExePath | Should -Be $want
+        }
+        finally { $env:ProgramFiles = $old }
+    }
+
     It "bootstrap v5+ falls back to Windows PowerShell 5.1 instead of stopping without pwsh" {
         $repo = Split-Path -Parent $PSScriptRoot
         $b = Get-Content -Path (Join-Path $repo "src/RelaxedIT.Update/bootstrap.ps1") -Raw
@@ -431,6 +461,96 @@ Describe "task steps as data (Get-RelaxedITTaskStep)" {
         @($steps | Where-Object { $_.When -notin @("always", "notDue", "due", "afterPatch") }) | Should -BeNullOrEmpty
         @($steps | Where-Object { $_.When -eq "due" }).Count | Should -Be 1
         @($steps.Name | Sort-Object -Unique).Count | Should -Be $steps.Count
+    }
+
+    It "every step has its own key and code, valid as telemetry counter, listed in the docs" {
+        $steps = @(Get-RelaxedITTaskStep)
+        $doc = Get-Content -Path (Join-Path $repo "docs/step-error-codes.md") -Raw -Encoding UTF8
+        @($steps.Key | Sort-Object -Unique).Count | Should -Be $steps.Count
+        @($steps.Code | Sort-Object -Unique).Count | Should -Be $steps.Count
+        foreach ($s in $steps)
+        {
+            "err$($s.Key)" | Should -MatchExactly '^[a-z][A-Za-z0-9]{0,31}$'
+            $s.Code % 100 | Should -Be 0
+            $doc | Should -Match "err$($s.Key)"
+            $doc | Should -Match "\b$($s.Code + 99)\b"
+        }
+    }
+}
+
+Describe "honest steps: a problem is an error with a code, not ok" {
+    BeforeAll {
+        function Get-StepCode([string]$Key)
+        {
+            InModuleScope RelaxedIT.Update -Parameters @{ k = $Key } {
+                param($k)
+                $script:RelaxedITStepCodes = @{}
+                $step = Get-RelaxedITTaskStep | Where-Object { $_.Key -eq $k }
+                $ctx = [pscustomobject]@{ Config = Get-RelaxedITClientConfig; Root = $TestDrive; PatchTimeoutMinutes = 1; DriverTimeoutMinutes = 1 }
+                $null = Invoke-RelaxedITStep -Name $step.Name -Script $step.Script -ArgumentList @(, $ctx) -Key $step.Key -Code $step.Code
+                $script:RelaxedITStepCodes[$k]
+            }
+        }
+    }
+
+    It "self update: failed says why, ok is 0" {
+        Mock -ModuleName RelaxedIT.Update Test-RelaxedITAdmin { $true }
+        Mock -ModuleName RelaxedIT.Update Compare-LastRun { $true }
+        Mock -ModuleName RelaxedIT.Update Update-LastRunTime { }
+        Mock -ModuleName RelaxedIT.Update Set-RelaxedITSelfUpdateResult { }
+        Mock -ModuleName RelaxedIT.Update Find-Module { throw "offline" }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITInstalledModuleVersion { }
+        Get-StepCode "SelfUpdate" | Should -Be 110
+        Mock -ModuleName RelaxedIT.Update Test-RelaxedITAdmin { $false }
+        Get-StepCode "SelfUpdate" | Should -Be 140
+        Mock -ModuleName RelaxedIT.Update RelaxedIT.Update.All { $true }
+        Get-StepCode "SelfUpdate" | Should -Be 0
+    }
+
+    It "self heal: repairs the rest too, reports the first problem" {
+        Mock -ModuleName RelaxedIT.Update Set-RelaxedITRootAcl { $true }
+        Mock -ModuleName RelaxedIT.Update Install-RelaxedITBootstrap { $true }
+        Mock -ModuleName RelaxedIT.Update Test-RelaxedITTask { $false }
+        Mock -ModuleName RelaxedIT.Update Register-RelaxedITTask { $false }
+        Mock -ModuleName RelaxedIT.Update Install-RelaxedITWatchdog { $false }
+        Mock -ModuleName RelaxedIT.Update Test-RelaxedITWatchdogTask { $true }
+        Mock -ModuleName RelaxedIT.Update Import-RelaxedITModuleNewest { }
+        Mock -ModuleName RelaxedIT.Update Get-Command { } -ParameterFilter { $Name -eq "Repair-RelaxedIT3rdParty" }
+        Get-StepCode "SelfHeal" | Should -Be 230
+        Should -Invoke -ModuleName RelaxedIT.Update Install-RelaxedITWatchdog -Times 1 -Exactly
+        { Repair-RelaxedITInstallation } | Should -Throw "*update task*watchdog.ps1*"
+    }
+
+    It "resources: missing stays an error every hour, but is only installed once a day" {
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITChocoPath { "choco" }
+        Mock -ModuleName RelaxedIT.Update Get-RelaxedITPwshPath { "pwsh" }
+        Mock -ModuleName RelaxedIT.Update Get-Module { } -ParameterFilter { $ListAvailable }
+        Mock -ModuleName RelaxedIT.Update RelaxedIT.Resources.Install { }
+        Get-StepCode "Resources" | Should -Be 330
+        Get-StepCode "Resources" | Should -Be 330
+        Should -Invoke -ModuleName RelaxedIT.Update RelaxedIT.Resources.Install -Times 1 -Exactly
+        Mock -ModuleName RelaxedIT.Update Get-Module { "da" } -ParameterFilter { $ListAvailable }
+        Get-StepCode "Resources" | Should -Be 0
+    }
+
+    It "child processes: timeout and crash have different codes" {
+        Mock -ModuleName RelaxedIT.Update Invoke-RelaxedITChildProcess { -1 }
+        Get-StepCode "DriverUpdates" | Should -Be 810
+        Get-StepCode "Patching" | Should -Be 710
+        Mock -ModuleName RelaxedIT.Update Invoke-RelaxedITChildProcess { 1 }
+        Get-StepCode "DriverUpdates" | Should -Be 820
+        Mock -ModuleName RelaxedIT.Update Invoke-RelaxedITChildProcess { throw "pwsh 7 not found" }
+        Get-StepCode "DriverUpdates" | Should -Be 899
+        Mock -ModuleName RelaxedIT.Update Invoke-RelaxedITChildProcess { 0 }
+        Get-StepCode "DriverUpdates" | Should -Be 0
+    }
+
+    It "patching: the exit code still reaches the task although the step is an error" {
+        Mock -ModuleName RelaxedIT.Update Invoke-RelaxedITChildProcess { -1 }
+        $out = InModuleScope RelaxedIT.Update {
+            Invoke-RelaxedITTaskPhase -Steps (Get-RelaxedITTaskStep) -When "due" -Context ([pscustomobject]@{ PatchTimeoutMinutes = 1 })
+        }
+        $out | Should -Be -1
     }
 }
 
@@ -452,7 +572,7 @@ Describe "RelaxedIT.Update.Task orchestrator (mocked steps, run.json, reporters)
         Mock -ModuleName RelaxedIT.Update Get-RelaxedITTaskStep {
             @(
                 [pscustomobject]@{ Name = "a"; When = "always"; Required = $true; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("a:$($ctx.PatchTimeoutMinutes)") } }
-                [pscustomobject]@{ Name = "boom"; When = "always"; Required = $false; Script = { param($ctx) throw "kaputt" } }
+                [pscustomobject]@{ Name = "boom"; Key = "Boom"; Code = 100; When = "always"; Required = $false; Script = { param($ctx) throw "kaputt" } }
                 [pscustomobject]@{ Name = "b"; When = "always"; Required = $false; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("b") } }
                 [pscustomobject]@{ Name = "nd"; When = "notDue"; Required = $false; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("nd") } }
                 [pscustomobject]@{ Name = "patch"; When = "due"; Required = $true; Script = { param($ctx) $null = $global:RelaxedITTestOrder.Add("patch"); 0 } }
@@ -478,6 +598,7 @@ Describe "RelaxedIT.Update.Task orchestrator (mocked steps, run.json, reporters)
         $run.patch.failed | Should -Be 1
         ($run.steps | Where-Object name -eq "boom").status | Should -Be "error"
         ($run.steps | Where-Object name -eq "boom").error | Should -Be "kaputt"
+        ($run.steps | Where-Object name -eq "boom").code | Should -Be 199
         (Get-RelaxedITRun -Root $script:root -LastPatch).action | Should -Be "DoneWithErrors"
         Should -Invoke -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping -Times 1 -Exactly -ParameterFilter { $action -eq "Start" -and -not $Details }
         Should -Invoke -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping -Times 1 -Exactly -ParameterFilter {
@@ -527,7 +648,27 @@ Describe "RelaxedIT.Update.Task orchestrator (mocked steps, run.json, reporters)
         $code = RelaxedIT.Update.Task -LastrunTime (Join-Path $script:root "lr.json")
         $code | Should -Be 1
         ($global:RelaxedITTestOrder -join ",") | Should -Be "a:120,b,patch,drv"
-        @((Get-RelaxedITRun -Root $script:root).steps | Where-Object { $_.name -like "report azlog*" -and $_.status -eq "error" }).Count | Should -Be 2
+        @((Get-RelaxedITRun -Root $script:root).steps | Where-Object { $_.name -like "report azlog*" -and $_.status -eq "error" -and $_.code -eq 999 }).Count | Should -Be 2
+    }
+
+    It "telemetry: the hourly run without patching sends the step errors, once a day, without texts" {
+        $env:RELAXEDIT_TELEMETRY = "1"
+        try
+        {
+            Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { }
+            Mock -ModuleName RelaxedIT.Update RelaxedIT.AzLog.Run.Ping { throw "table offline" }
+            $lr = Join-Path $script:root "lr.json"
+            Update-LastRunTime -LastrunTime $lr
+            $null = RelaxedIT.Update.Task -LastrunTime $lr
+            $null = RelaxedIT.Update.Task -LastrunTime $lr
+            Should -Invoke -ModuleName RelaxedIT.Update Invoke-WebRequest -Times 1 -Exactly
+            Should -Invoke -ModuleName RelaxedIT.Update Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+                $e = $Body | ConvertFrom-Json
+                $e.app -eq "relaxedit-update" -and $e.action -eq "DoneWithErrors" -and $e.counters.errBoom -eq 199 -and
+                $e.counters.errReportAzlog -eq 999 -and $Body -notmatch "kaputt|offline"
+            }
+        }
+        finally { $env:RELAXEDIT_TELEMETRY = "0" }
     }
 }
 
@@ -571,6 +712,70 @@ Describe "CurrentUser scope (reported, removed only by the user himself)" {
     }
 }
 
+
+Describe "Step errors in the telemetry (state, once a day, all clear)" {
+    BeforeEach {
+        $script:sroot = Join-Path $script:tmp ("steps-" + [guid]::NewGuid())
+        New-Item -ItemType Directory -Path $script:sroot -Force | Out-Null
+        $script:t0 = [datetime]"2026-12-23 08:00"
+        $global:RelaxedITTestSent = New-Object System.Collections.ArrayList
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { $null = $global:RelaxedITTestSent.Add(($Body | ConvertFrom-Json)) }
+        function Send-Test([double]$Hours, [hashtable]$Codes)
+        {
+            $run = [pscustomobject]@{ version = "0.1.15"; ring = 1; action = "Skip" }
+            Send-RelaxedITStepTelemetry -Run $run -Codes $Codes -Url "http://x.invalid/v1/event" -Root $script:sroot -Now $script:t0.AddHours($Hours)
+        }
+    }
+    AfterAll { Remove-Variable -Name RelaxedITTestSent -Scope Global -ErrorAction SilentlyContinue }
+
+    It "all fine: sends nothing" {
+        Send-Test 0 @{ SelfUpdate = 0; Resources = 0 }
+        $global:RelaxedITTestSent.Count | Should -Be 0
+    }
+
+    It "same error once in 24 h, a new cause or step right away" {
+        0..23 | ForEach-Object { Send-Test $_ @{ SelfUpdate = 110 } }
+        $global:RelaxedITTestSent.Count | Should -Be 1
+        Send-Test 24 @{ SelfUpdate = 110 }
+        $global:RelaxedITTestSent.Count | Should -Be 2
+        Send-Test 25 @{ SelfUpdate = 120; Resources = 330 }
+        $global:RelaxedITTestSent.Count | Should -Be 3
+        $global:RelaxedITTestSent[2].counters.errSelfUpdate | Should -Be 120
+        $global:RelaxedITTestSent[2].counters.errResources | Should -Be 330
+    }
+
+    It "fixed: one Done without counters, then silence" {
+        Send-Test 0 @{ SelfUpdate = 110 }
+        1..30 | ForEach-Object { Send-Test $_ @{ SelfUpdate = 0 } }
+        $global:RelaxedITTestSent.Count | Should -Be 2
+        $global:RelaxedITTestSent[1].action | Should -Be "Done"
+        $global:RelaxedITTestSent[1].PSObject.Properties.Name | Should -Not -Contain "counters"
+    }
+
+    It "an error that comes and goes every hour: at most 2 events a day" {
+        0..23 | ForEach-Object { Send-Test $_ @{ SelfUpdate = $(if ($_ % 2) { 0 } else { 110 }) } }
+        $global:RelaxedITTestSent.Count | Should -Be 2
+    }
+
+    It "a step that did not run keeps its last result, for 7 days at most" {
+        Send-Test 0 @{ DriverUpdates = 820; SelfUpdate = 0 }
+        Send-Test 25 @{ SelfUpdate = 0 }
+        $global:RelaxedITTestSent[1].counters.errDriverUpdates | Should -Be 820
+        Send-Test 169 @{ SelfUpdate = 0 }
+        $global:RelaxedITTestSent[2].action | Should -Be "Done"
+    }
+
+    It "not sent: next run tries again, never throws, also with a broken state file" {
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { throw "offline" }
+        { Send-Test 0 @{ SelfUpdate = 110 } } | Should -Not -Throw
+        Mock -ModuleName RelaxedIT.Update Invoke-WebRequest { $null = $global:RelaxedITTestSent.Add(($Body | ConvertFrom-Json)) }
+        Send-Test 1 @{ SelfUpdate = 110 }
+        $global:RelaxedITTestSent.Count | Should -Be 1
+        "{ kaputt" | Set-Content -Path (Join-Path $script:sroot "steperrors.json")
+        { Send-Test 2 @{ SelfUpdate = 110 } } | Should -Not -Throw
+        $global:RelaxedITTestSent.Count | Should -Be 2
+    }
+}
 
 Describe "Telemetry (opt-in, fire and forget)" {
     BeforeEach {

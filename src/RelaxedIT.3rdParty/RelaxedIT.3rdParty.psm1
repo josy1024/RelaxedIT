@@ -740,7 +740,12 @@ function Set-RelaxedIT3rdPartyDataAcl
     $req = Join-Path $script:DataDir "request"
     if (-not (Test-Path -Path $req)) { New-Item -ItemType Directory -Path $req -Force | Out-Null }
     $out = & icacls.exe $req /grant "*S-1-5-32-545:(OI)(CI)M" /C /Q 2>&1
-    if ($LASTEXITCODE -ne 0) { Write-RelaxedIT -logtext "[WRN] icacls request folder rc $LASTEXITCODE : $out" }
+    if ($LASTEXITCODE -ne 0)
+    {
+        Write-RelaxedIT -logtext "[WRN] icacls request folder rc $LASTEXITCODE : $out"
+        return $false
+    }
+    return $true
 }
 
 function Read-RelaxedIT3rdPartyRequests
@@ -1305,12 +1310,12 @@ function Repair-RelaxedIT3rdParty
     <#
     .SYNOPSIS
         Self heal for the 3rd party part, called by Repair-RelaxedITInstallation: data folder ACL + notify task.
+        Tries both, throws when one of them did not work.
     #>
-    Set-RelaxedIT3rdPartyDataAcl
-    if (-not (Test-RelaxedIT3rdPartyNotifyTask))
-    {
-        $null = Register-RelaxedIT3rdPartyNotifyTask
-    }
+    $problems = @()
+    if (-not (Set-RelaxedIT3rdPartyDataAcl)) { $problems += "request folder permissions not set" }
+    if (-not (Test-RelaxedIT3rdPartyNotifyTask) -and -not (Register-RelaxedIT3rdPartyNotifyTask)) { $problems += "notify task not registered" }
+    if ($problems.Count -gt 0) { throw ($problems -join ", ") }
 }
 
 function RelaxedIT.3rdParty.chocolist {
@@ -1345,7 +1350,8 @@ function RelaxedIT.3rdParty.WindowsDrivers {
     # throws when PSWindowsUpdate is missing -> child exit code 1 -> visible in the task log
     Import-Module PSWindowsUpdate -ErrorAction Stop
 
-    $drivers = @(Get-WindowsUpdate -Category $category)
+    # Stop: a failed search must not look like "nothing available"
+    $drivers = @(Get-WindowsUpdate -Category $category -ErrorAction Stop)
     if ($drivers.Count -eq 0)
     {
         Write-RelaxedIT "[INF] driver updates: nothing available"
@@ -1360,5 +1366,7 @@ function RelaxedIT.3rdParty.WindowsDrivers {
         Write-RelaxedIT "[DRIVER] $($r.Result) ""$($r.Title)"""
     }
     Write-RelaxedIT "[DONE] driver updates: $($results.Count) result(s)"
+    $failed = @($results | Where-Object { "$($_.Result)" -eq "Failed" })
+    if ($failed.Count -gt 0) { throw "$($failed.Count) driver update(s) failed: $(($failed.Title | Sort-Object -Unique) -join '; ')" }
 }
 
