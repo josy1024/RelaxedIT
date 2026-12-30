@@ -41,6 +41,12 @@ the check before loading made .NET remember "DLL not there"; the current Azure D
   `Import-RelaxedITAzLogAssembly` is gone. `C:\ProgramData\RelaxedIT\packages` is no longer used and can be deleted.
 - the table is no longer created automatically, not even with an account key (a table SAS never could).
 
+### Fixed: winget fallback for pwsh 7 also works in the SYSTEM task (2026-12-23)
+
+- `bootstrap.ps1` (v6) and `Install-RelaxedITPwsh` looked for winget only on the PATH. SYSTEM does not have it there,
+  so the winget step was silently skipped. Now they also look into the newest DesktopAppInstaller folder.
+- winget exit code and last lines are in the log, also when winget is missing or cannot start
+
 ## [0.1.14] - 2026-12-22
 
 ### Added: RelaxedIT.ConsoleMenu, cursor menu for the console (2026-12-22)

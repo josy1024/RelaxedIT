@@ -66,6 +66,29 @@ function Get-RelaxedITChocoPath
     return $null
 }
 
+function Get-RelaxedITWingetExePath
+{
+    <#
+    .SYNOPSIS
+        winget.exe also for SYSTEM (only on the PATH of normal users): newest DesktopAppInstaller folder in WindowsApps.
+        Own copy on purpose: installing pwsh must not depend on RelaxedIT.3rdParty (Get-RelaxedITWingetPath).
+    #>
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    if (-not $env:ProgramFiles) { return $null }
+    $best = $null; $bestVersion = $null
+    foreach ($d in @(Get-ChildItem -Path (Join-Path $env:ProgramFiles "WindowsApps") -Directory -Filter "Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe" -ErrorAction SilentlyContinue))
+    {
+        $exe = Join-Path $d.FullName "winget.exe"
+        $v = $null
+        if ([version]::TryParse(($d.Name -split "_")[1], [ref]$v) -and (Test-Path -Path $exe) -and ($null -eq $bestVersion -or $v -gt $bestVersion))
+        {
+            $best = $exe; $bestVersion = $v
+        }
+    }
+    return $best
+}
+
 function Get-RelaxedITWindowsPowerShellPath
 {
     <#
@@ -156,15 +179,24 @@ function Install-RelaxedITPwsh
 
     if ($Method -contains "winget")
     {
-        $winget = Get-Command winget.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        $winget = Get-RelaxedITWingetExePath
         if ($winget)
         {
-            Write-RelaxedIT -logtext "[INF] installing pwsh 7 via winget"
-            $out = @(& $winget.Source install --id Microsoft.PowerShell --exact --silent --scope machine --accept-source-agreements --accept-package-agreements 2>&1)
-            $rc = $LASTEXITCODE
+            Write-RelaxedIT -logtext "[INF] installing pwsh 7 via winget ($winget)"
+            $rc = -1
+            try
+            {
+                $out = @(& $winget install --id Microsoft.PowerShell --exact --silent --scope machine --accept-source-agreements --accept-package-agreements 2>&1)
+                $rc = $LASTEXITCODE
+            }
+            catch { $out = @("could not start: $($_.Exception.Message)") } # the MSI below must still get its chance
             $pwsh = Get-RelaxedITPwshPath
             if ($pwsh) { Write-RelaxedIT -logtext "[OK] pwsh 7 installed via winget (rc $rc): ""$pwsh"""; return $pwsh }
             Write-RelaxedIT -logtext "[WRN] winget install Microsoft.PowerShell failed (rc $rc): $((@($out | Select-Object -Last 3)) -join ' | ')" -ForegroundColor Yellow
+        }
+        else
+        {
+            Write-RelaxedIT -logtext "[WRN] winget not found, skipping winget for pwsh 7" -ForegroundColor Yellow
         }
     }
 

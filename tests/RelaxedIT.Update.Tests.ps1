@@ -413,6 +413,36 @@ Describe "without pwsh 7 (Windows PowerShell 5.1 fallback)" {
         Install-RelaxedITPwsh | Should -Be "C:\Program Files\PowerShell\7\pwsh.exe"
     }
 
+    It "finds winget without PATH (SYSTEM): newest DesktopAppInstaller folder that has winget.exe" {
+        $file = Join-Path (Split-Path -Parent $PSScriptRoot) "src/RelaxedIT.Update/bootstrap.ps1"
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "Get-WingetPath" }, $true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+        Mock Get-Command { $null } -ParameterFilter { $Name -eq "winget.exe" }
+        Mock -ModuleName RelaxedIT.Update Get-Command { $null } -ParameterFilter { $Name -eq "winget.exe" }
+
+        $old = $env:ProgramFiles
+        try
+        {
+            $env:ProgramFiles = Join-Path $script:tmp "pf-winget"
+            Get-WingetPath | Should -BeNullOrEmpty
+            Get-RelaxedITWingetExePath | Should -BeNullOrEmpty
+
+            $apps = Join-Path $env:ProgramFiles "WindowsApps"
+            # 1.9 < 1.22 as version (not as text), 1.99 has no winget.exe (resource package)
+            foreach ($v in @("1.9.0.0_x64", "1.22.0.0_x64", "1.99.0.0_neutral"))
+            {
+                $dir = Join-Path $apps "Microsoft.DesktopAppInstaller_$($v)__8wekyb3d8bbwe"
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                if ($v -notlike "*neutral") { New-Item -ItemType File -Path (Join-Path $dir "winget.exe") | Out-Null }
+            }
+            $want = Join-Path $apps "Microsoft.DesktopAppInstaller_1.22.0.0_x64__8wekyb3d8bbwe" | Join-Path -ChildPath "winget.exe"
+            Get-WingetPath | Should -Be $want
+            Get-RelaxedITWingetExePath | Should -Be $want
+        }
+        finally { $env:ProgramFiles = $old }
+    }
+
     It "bootstrap v5+ falls back to Windows PowerShell 5.1 instead of stopping without pwsh" {
         $repo = Split-Path -Parent $PSScriptRoot
         $b = Get-Content -Path (Join-Path $repo "src/RelaxedIT.Update/bootstrap.ps1") -Raw
