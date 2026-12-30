@@ -8,7 +8,7 @@ missing version numbers are for refactoring, tests and code optimisations.
 
 [README.md](README.md)
 
-## [Unreleased]
+## [0.1.15] - 2026-12-30
 
 ### Added: error codes per step, reported by telemetry (2026-12-23)
 
